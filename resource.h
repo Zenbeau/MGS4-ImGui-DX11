@@ -1,6 +1,6 @@
 //{{NO_DEPENDENCIES}}
 // Microsoft Visual C++ generated include file.
-// Used by ImGui_DX11_MGS4.rc
+// Used by MGS4-ImGui-DX11.rc
 //
 #define IDR_WAVE1                       101
 #define IDR_WAVE2                       102

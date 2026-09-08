@@ -146,7 +146,7 @@
     </Media>
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="ImGui_DX11_MGS4.rc">
+    <ResourceCompile Include="MGS4-ImGui-DX11.rc">
       <Filter>Resource Files</Filter>
     </ResourceCompile>
   </ItemGroup>
