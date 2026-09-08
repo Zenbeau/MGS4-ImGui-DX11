@@ -1,9 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include "../ext/MinHook/MinHook.h"
 #if _WIN64 
-#pragma comment(lib, "MinHook/libMinHook.x64.lib")
+#pragma comment(lib, "../ext/MinHook/libMinHook.x64.lib")
 #else
-#pragma comment(lib, "MinHook/libMinHook.x86.lib")
+#pragma comment(lib, "../ext/MinHook/libMinHook.x86.lib")
 #endif
 
 #include "../ext/ImGui/imgui.h"
@@ -26,7 +26,7 @@
 #include <fstream>   // for std::ifstream
 #include <string>    // for std::string, std::getline
 #include <algorithm> // for std::clamp
-#include "Font.h"
+#include "../ext/assets/Font.h"
 
 // Globals
 HINSTANCE dll_handle;

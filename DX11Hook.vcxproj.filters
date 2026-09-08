@@ -77,7 +77,7 @@
     <ClInclude Include="src\globals.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\Font.h">
+    <ClInclude Include="ext\assets\Font.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="resource.h">
@@ -94,7 +94,7 @@
     <MASM Include="src\PlayerCoords.asm">
       <Filter>Source Files</Filter>
     </MASM>
-    <MASM Include="src\Stealth.asm">
+    <MASM Include="src\StealthCamo.asm">
       <Filter>Source Files</Filter>
     </MASM>
     <MASM Include="src\NoReload.asm">
