@@ -1,0 +1,22 @@
+.DATA
+
+.CODE
+ALIGN 16
+
+EXTERN JumpBack13 : QWORD
+EXTERN oht_Flag : BYTE
+
+oht_Beautys PROC
+newmem:
+  cmp byte ptr [oht_Flag],0
+  je originalcode
+  xor eax,eax  ;modified code
+
+originalcode:
+  mov [rbp+0000031Ch],eax
+  add [rdi+0000467Ch],ebx
+  mov edx,[rbp+0000031Ch]
+  jmp [JumpBack13]
+
+oht_Beautys ENDP
+END
