@@ -1093,6 +1093,23 @@ void Give_All_Items()
 	}
 }
 
+void Give_All_Consumables()
+{
+	for (const auto& category : g_AllCategories)
+	{
+		if (category.categoryName == "Items")
+		{
+			for (const auto& entry : category.entries)
+			{
+				if (Is_Consumable_Item(entry.id))
+				{
+					Give_Item(entry.id, static_cast<uint16_t>(itemQuantity));
+				}
+			}
+		}
+	}
+}
+
 void Give_All_Apparel()
 {
 	for (const auto& category : g_AllCategories)
@@ -2331,13 +2348,26 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					else if (activeCategory.categoryName == std::string("Items"))
 					{
-						if (ImGui::Button("Give All Items"))
+						if (Is_Consumable_Item(selectedEntry.id))
 						{
-							Give_All_Items();
-							PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+							if (ImGui::Button("Give All Consumables"))
+							{
+								Give_All_Consumables();
+								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+							}
+							ImGui::SameLine();
+							HelpMarker("Sets every consumable item to the Item Quantity above");
 						}
-						ImGui::SameLine();
-						HelpMarker("Your selection above sets Item Quantity for all items here");
+						else
+						{
+							if (ImGui::Button("Give All Items"))
+							{
+								Give_All_Items();
+								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+							}
+							ImGui::SameLine();
+							HelpMarker("Gives every item; consumables use the last Item Quantity value");
+						}
 					}
 					else
 					{
