@@ -19,9 +19,9 @@ extern "C"
 	// Enemy State
 	extern bool enemy_Flag;
     extern bool KillAllEnemies_Flag;
-    extern bool TranqAllEnemies_Flag;
-	extern uintptr_t JumpBack14;
-
+    extern bool SleepAllEnemies_Flag;
+    extern uintptr_t JumpBack14;
+    
     // No Reload
     extern bool NoReload_Flag;
     extern uintptr_t conditionaljumpA;
@@ -38,7 +38,13 @@ extern "C"
     // Stealth Camo
     extern bool stealthCamo_Flag;
     extern uintptr_t JumpBack5;
-    
+    // Stealth (Overdrive)
+    extern bool Stealth_Overdrive_Flag;
+    extern uintptr_t JumpBack17;
+    extern uintptr_t callback1;
+    // Stealth (Ghost)
+    extern bool Stealth_Ghost_Flag;
+    extern uintptr_t JumpBack18;
     // No Alerts
     extern uintptr_t JumpBack2;
 
@@ -70,6 +76,8 @@ extern "C"
     void Invulnerable();
     void InfiniteHealth();
     void EnemyState();
+    void StealthOverdrive();
+    void StealthGhost();
     void NoReload();
     void InfiniteAmmoF();
     void InfiniteAmmoT();

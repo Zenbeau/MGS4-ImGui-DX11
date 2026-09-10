@@ -48,7 +48,7 @@ bool infiniteHP_Flag{ false };
 // Enemy State
 bool enemy_Flag{ false };
 bool KillAllEnemies_Flag{ false };
-bool TranqAllEnemies_Flag{ false };
+bool SleepAllEnemies_Flag{ false };
 uintptr_t JumpBack14{};
 // One Hit Kill
 //bool ohk_Flag{ 0 };
@@ -96,7 +96,7 @@ uintptr_t JumpBack16{};
 bool InfiniteSuppressors_Flag{ false };
 uintptr_t JumpBack8{};
 
-// variables for Give Weapon, Bullets (Ammo) and Items
+// variables for Give Weapon, Bullets (Ammo) and Items (imgui combo)
 static int masterCategoryIdx = 0;
 static int masterItemIdx = 0;
 static int masterWeaponStateIdx = 2; // defaults to 'Unlock' (2) for weapons
@@ -109,7 +109,13 @@ static ImGuiTextFilter masterFilter;
 // Stealth Camo
 bool stealthCamo_Flag{};
 uintptr_t JumpBack5{};
-
+// Stealth (Overdrive)
+bool Stealth_Overdrive_Flag{ false };
+uintptr_t JumpBack17{};
+uintptr_t callback1{ moduleBase + 0xB3D490 };
+// Stealth (Ghost)
+bool Stealth_Ghost_Flag{ false };
+uintptr_t JumpBack18{};
 // No Alerts
 uintptr_t JumpBack2{};
 
@@ -165,6 +171,7 @@ bool Far_Hook(void* hookAddress, void* functionA, size_t len)
 
 		memset((void*)nop_offset, 0x90, len - 14);
 	}
+	FlushInstructionCache(GetCurrentProcess(), hookAddress, len);
 
 	DWORD temp;
 	VirtualProtect(hookAddress, len, protection, &temp);
@@ -179,6 +186,7 @@ void setmemory_back(void* AddressHere, BYTE* value, unsigned int Length)
 	VirtualProtect(AddressHere, Length, PAGE_EXECUTE_READWRITE, &Protector);
 
 	memcpy(AddressHere, value, Length); // No need to cast value to BYTE*
+	FlushInstructionCache(GetCurrentProcess(), AddressHere, Length);
 
 	DWORD Temporary;
 	VirtualProtect(AddressHere, Length, Protector, &Temporary);
@@ -208,6 +216,7 @@ namespace mem
 		DWORD oldprotect;
 		VirtualProtect(dst, size, PAGE_EXECUTE_READWRITE, &oldprotect);
 		memset(dst, 0x90, size);
+		FlushInstructionCache(GetCurrentProcess(), dst, size);
 		VirtualProtect(dst, size, oldprotect, &oldprotect);
 	}
 
@@ -216,10 +225,11 @@ namespace mem
 		DWORD oldprotect;
 		VirtualProtect(dst, size, PAGE_EXECUTE_READWRITE, &oldprotect);
 		memcpy(dst, src, size);
+		FlushInstructionCache(GetCurrentProcess(), dst, size);
 		VirtualProtect(dst, size, oldprotect, &oldprotect);
 	}
 
-	// 3. toggle function (handles both NOPing and restoring the bytes back)
+	// toggle function (helper function that handles both NOPing and restoring the bytes back)
 	void ToggleNop(BYTE* dst, const BYTE* origBytes, unsigned int size, bool enable)
 	{
 		if (enable)
@@ -239,12 +249,14 @@ void deactivate_All()
 	//ohk_Flag = false;
 	enemy_Flag = false;
 	KillAllEnemies_Flag = false;
-	TranqAllEnemies_Flag = false;
+	SleepAllEnemies_Flag = false;
 	infiniteHP_Flag = false;
 	NoReload_Flag = false;
 	infiniteAmmo_Flag = false;
 	InfiniteSuppressors_Flag = false;
 	stealthCamo_Flag = false;
+	Stealth_Overdrive_Flag = false;
+	Stealth_Ghost_Flag = false;
 	speed1_Flag = false;
 	player_Flag = false;
 	items_Flag = false;
@@ -262,6 +274,16 @@ void deactivate_All()
 	toggle9 = false;
 	toggle10 = false;
 	toggle11 = false;
+
+	mem::Patch(
+		reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),
+		reinterpret_cast<const BYTE*>("\xE8\x1B\x31\x01\x00"),  // restore original bytes for silent footsteps stealth cheat
+		5);
+
+	mem::Patch(
+		reinterpret_cast<BYTE*>(moduleBase + 0x6CE3B),
+		reinterpret_cast<const BYTE*>("\x66\x89\x48\x14"),  // restore original bytes for infinite items cheat
+		4);
 }
 
 void PlayerSpeed_Function()
@@ -1178,7 +1200,7 @@ present p_present;
 present p_present_target;
 bool get_present_pointer()
 {
-	       // ============= Setup ============= //
+	       // ============= Setup (cheat hooks/injection) ============= //
 
 	// Invulnerable hook
 	uintptr_t module_address0 = moduleBase + 0x96BCE0;
@@ -1218,7 +1240,14 @@ bool get_present_pointer()
 	uintptr_t module_address5 = moduleBase + 0x8DAB0D;
 	JumpBack5 = module_address5 + 14;
 	Far_Hook((void*)module_address5, (void*)StealthCamo, 14);
-
+	// Stealth (Overdrive) hook
+	uintptr_t module_address17 = moduleBase + 0xB3D360;
+	JumpBack17 = module_address17 + 14;
+	Far_Hook((void*)module_address17, (void*)StealthOverdrive, 14);
+	// Stealth (Ghost) hook
+	uintptr_t module_address18 = moduleBase + 0xB46440;
+	JumpBack18 = module_address18 + 16;
+	Far_Hook((void*)module_address18, (void*)StealthGhost, 16);
 	// No Alerts hook
 	uintptr_t module_address2 = moduleBase + 0xB5F120;
 	JumpBack2 = module_address2 + 16;
@@ -1601,6 +1630,20 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		if (GetAsyncKeyState(VK_NUMPAD4) & 0x8000) {
 			if (!num4Last) {
 				stealthCamo_Flag = !stealthCamo_Flag;
+				
+				if (stealthCamo_Flag) {
+					mem::Patch(
+						reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),  // Destination Address
+						reinterpret_cast<const BYTE*>("\x31\xC0\x90\x90\x90"),  // Original Bytes to patch
+						5);
+				}
+				else {
+					mem::Patch(
+						reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),
+						reinterpret_cast<const BYTE*>("\xE8\x1B\x31\x01\x00"),
+						5);
+				}
+
 				PlayToggleSound(stealthCamo_Flag);
 				num4Last = true;
 			}
@@ -1651,9 +1694,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 				items_Flag = !items_Flag;
 
 				mem::ToggleNop(
-					(BYTE*)(moduleBase + 0x6CE3B),  // Destination Address
-					(BYTE*)"\x66\x89\x48\x14",  // Original Bytes to restore
-					4,  // Instruction Length (4 bytes)
+					reinterpret_cast<BYTE*>(moduleBase + 0x6CE3B),  // destination address
+					reinterpret_cast<const BYTE*>("\x66\x89\x48\x14"),  // original bytes to restore
+					4,  // instruction length (4 bytes)
 					items_Flag
 				);
 
@@ -1859,11 +1902,11 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							PlayToggleSound(KillAllEnemies_Flag);
 						}
 						ImGui::SameLine();
-						HelpMarker("To kill all, enable both 'Kill All Enemies' and 'Tranq All Enemies' simultaneously. if you still don't see an effect, try reloading checkpoint or your saved game after enabling both");
+						HelpMarker("To kill all, enable both 'Kill All Enemies' and 'Sleep All Enemies' simultaneously. if you still don't see an effect, try reloading checkpoint or your saved game after enabling both");
 
-						if (ImGui::Checkbox("Tranq All Enemies", &TranqAllEnemies_Flag))
+						if (ImGui::Checkbox("Sleep All Enemies", &SleepAllEnemies_Flag))
 						{
-							PlayToggleSound(TranqAllEnemies_Flag);
+							PlayToggleSound(SleepAllEnemies_Flag);
 						}
 						ImGui::SameLine();
 						HelpMarker("For this, you don't need to enable both (this and the checkbox above) simultaneously. if you don't see an effect, try reloading checkpoint or your saved game after enabling both. this works fine on regular enemy NPCs, but I don't recommend using this with boss fights, for that, use One-Hit Tranq instead");
@@ -2003,11 +2046,38 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 										
 					if (ImGui::Checkbox("Stealth Camo", &stealthCamo_Flag))
 					{
+						if (stealthCamo_Flag) {
+							mem::Patch(
+								reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),  // destination address
+								reinterpret_cast<const BYTE*>("\x31\xC0\x90\x90\x90"),  // xor eax,eax and nops. replacement bytes to patch
+								5);
+						}
+						else {
+							mem::Patch(
+								reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),
+								reinterpret_cast<const BYTE*>("\xE8\x1B\x31\x01\x00"),  // restore original bytes
+								5);
+						}
+
 						PlayToggleSound(stealthCamo_Flag);
 					}
 					ImGui::SameLine();
-					HelpMarker("machines (like Gekkos, Dwarf Gekkos) can still make the alert chime go off, but don't worry, it won't trigger an alert phase. regular enemy NPCs won't be able to spot you. if you shoot your weapon near an enemy NPC, you will hear the alert chime, but again, it will not trigger an alert phase");
+					HelpMarker("machines (like Gekkos, Dwarf Gekkos etc) or shooting your weapon near an enemy can still make the alert chime go off, but it won't trigger an alert phase. regular enemy NPCs won't be able to spot you. This also gives silent footsteps. Do NOT activate while already in an alert phase because it will freeze and restart the timer");
 					align_text("Numpad 4", ImGui::GetContentRegionAvail().x);
+
+					if (ImGui::Checkbox("Stealth (Overdrive)", &Stealth_Overdrive_Flag))
+					{
+						PlayToggleSound(Stealth_Overdrive_Flag);
+					}
+					ImGui::SameLine();
+					HelpMarker("Experimental. FYI, this breaks the game a little. a second Stealth cheat. if you want, use it with Stealth Camo for Ultimate Stealth. with this Stealth cheat, enemies and machines (like Gekkos, Dwarf Gekkos etc) will not be able to see you (most of the time) or hear your footsteps, but you also won't be able to interact with them fully, you won't be able to CQC or hold enemies up. NPCs will usually ignore everyone, like PMC won't fight with the Resistance/Rebel Forces, but sometimes they do depending on the situation. They also usually ignore the player, but some enemies might still shoot at you, even though no alert phase is triggered. This can also reset the timer if activated during any active threat phase");
+					
+					if (ImGui::Checkbox("Stealth (Ghost)", &Stealth_Ghost_Flag))
+					{
+						PlayToggleSound(Stealth_Ghost_Flag);
+					}
+					ImGui::SameLine();
+					HelpMarker("third Stealth cheat. this is ok, but for a better Stealth cheat, just use Stealth Camo");
 
 					ImGui::NewLine();
 					if (ImGui::Button("Deactivate All Cheats"))
@@ -2054,8 +2124,8 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					if (ImGui::Checkbox("Infinite Items", &items_Flag))
 					{
 						mem::ToggleNop(
-							(BYTE*)(moduleBase + 0x6CE3B),  // Destination Address
-							(BYTE*)"\x66\x89\x48\x14",  // Original Bytes to restore
+							reinterpret_cast<BYTE*>(moduleBase + 0x6CE3B),  // Destination Address
+							reinterpret_cast<const BYTE*>("\x66\x89\x48\x14"),  // Original Bytes to restore
 							4,  // Instruction Length (4 bytes)
 							items_Flag
 						);
@@ -2510,19 +2580,34 @@ void Shutdown()
 	// Stealth Camo hook
 	uintptr_t module_address5 = moduleBase + 0x8DAB0D;
 	setmemory_back((void*)module_address5, (BYTE*)"\x41\xD3\xE0\x48\x8D\x05\xA5\xA6\x5D\x23\x42\x8B\x04\x88", 14);
-
+	// Stealth (Overdrive) hook
+	uintptr_t module_address17 = moduleBase + 0xB3D360;
+	setmemory_back((void*)module_address17, (BYTE*)"\x40\x53\x48\x83\xEC\x20\x48\x8B\xD9\xE8\x22\x01\x00\x00", 14);
+	// Stealth (Ghost) hook
+	uintptr_t module_address18 = moduleBase + 0xB46440;
+	setmemory_back((void*)module_address18, (BYTE*)"\x40\x55\x56\x57\x41\x56\x48\x83\xEC\x68\x45\x33\xF6\x48\x8B\xFA", 16);
 	// No Alerts hook
 	uintptr_t module_address2 = moduleBase + 0xB5F120;
 	setmemory_back((void*)module_address2, (BYTE*)"\x48\x89\x4C\x24\x08\x53\x48\x81\xEC\x90\x00\x00\x00\x48\x8B\xD9", 16);
+	
+	mem::Patch(
+		reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),
+		reinterpret_cast<const BYTE*>("\xE8\x1B\x31\x01\x00"),  // restore original bytes for silent footsteps stealth cheat
+		5);
+
+	mem::Patch(
+		reinterpret_cast<BYTE*>(moduleBase + 0x6CE3B),
+		reinterpret_cast<const BYTE*>("\x66\x89\x48\x14"),  // restore bytes for infinite items cheat
+		4);
 
 	// Get View Angles hook
 	uintptr_t module_address6 = moduleBase + 0xBABCA;
 	setmemory_back((void*)module_address6, (BYTE*)"\xF3\x0F\x7F\x51\x10\x0F\x28\x15\x1A\x75\x5A\x01\x66\x41\x0F\x38\x00\xD7", 18);
-	
+
 	// Get Player Coordinates hook
 	uintptr_t module_address7 = moduleBase + 0xD33C02;
 	setmemory_back((void*)module_address7, (BYTE*)"\xF3\x0F\x11\x53\x18\x48\x8B\x93\x98\x01\x00\x00\x48\x85\xD2", 15);
-	
+
 	// Psyche LOctopus/RRaven hook
 	uintptr_t module_address9 = moduleBase + 0xB7F83B;
 	setmemory_back((void*)module_address9, (BYTE*)"\x48\xC1\xF9\x3F\x23\xC8\x03\xCA\x41\x89\x88\x1C\x03\x00\x00", 15);

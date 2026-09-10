@@ -136,6 +136,12 @@
     <MASM Include="src\InfiniteAmmoThrowables.asm">
       <Filter>Source Files</Filter>
     </MASM>
+    <MASM Include="src\StealthOverdrive.asm">
+      <Filter>Source Files</Filter>
+    </MASM>
+    <MASM Include="src\StealthGhost.asm">
+      <Filter>Source Files</Filter>
+    </MASM>
   </ItemGroup>
   <ItemGroup>
     <Media Include="ext\assets\cheat_on.wav">

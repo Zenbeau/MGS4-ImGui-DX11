@@ -195,6 +195,8 @@
     <ClInclude Include="ext\MinHook\MinHook.h" />
   </ItemGroup>
   <ItemGroup>
+    <MASM Include="src\StealthGhost.asm" />
+    <MASM Include="src\StealthOverdrive.asm" />
     <MASM Include="src\EnemyState.asm" />
     <MASM Include="src\InfiniteAmmoFirearms.asm" />
     <MASM Include="src\InfiniteAmmoThrowables.asm" />

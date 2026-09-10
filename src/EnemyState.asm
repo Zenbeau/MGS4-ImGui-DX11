@@ -5,7 +5,7 @@ ALIGN 16
 
 EXTERN JumpBack14 : QWORD
 EXTERN KillAllEnemies_Flag : BYTE
-EXTERN TranqAllEnemies_Flag : BYTE
+EXTERN SleepAllEnemies_Flag : BYTE
 
 EnemyState PROC
 newmem:
@@ -14,7 +14,7 @@ newmem:
   mov dword ptr [rdi+314h],0  ;enemy health
 
 psyche:
-  cmp byte ptr [TranqAllEnemies_Flag],0
+  cmp byte ptr [SleepAllEnemies_Flag],0
   je originalcode
   mov dword ptr [rdi+324h],0  ;enemy psyche
 
