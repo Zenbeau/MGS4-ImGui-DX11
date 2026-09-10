@@ -508,9 +508,15 @@ enum ItemID : int
 	STEALTH = 0x10,
 	SYRINGE = 0x11,
 	S_PLUG = 0x12,
+	BINOCULARS = 0x13,
+	SUPER_SCANNING_PLUG = 0x14,
+	FACE_CAMO_EQUIPMENT = 0x15,
+	ENHANCED_NIGHT_VISION_GOGGLES = 0x16,
+	KEROTAN = 0x17,
+	GA_KO = 0x18,
 
 	// DISGUISES & FACE CAMOS
-	//BODYCOMBAT_SUIT = 0x19,
+	OCTOCAMO = 0x19,
 	DISGUISE_M_E = 0x1A,
 	DISGUISE_S_A = 0x1B,
 	DISGUISE_E_E = 0x1C,
@@ -534,64 +540,64 @@ enum ItemID : int
 	RAIDEN_B = 0x2C,
 
 	// COMMAND VESTS
+	KHAKI_VEST = 0x2D,
+	OLIVE_DRAB_VEST = 0x2E,
+	BLACK_VEST = 0x2F,
+	GRAY_VEST = 0x30,
+	NAVY_BLUE_VEST = 0x31,
 	GREEN_VEST = 0x32,
 	BLUE_VEST = 0x33,
 	RED_VEST = 0x34,
 	ORANGE_VEST = 0x35,
 	TAN_VEST = 0x36,
-	
-	// IPOD SONGS or COLLECTIBLES STUFF MAYBE (0x38 - 0x53)
-	/*KEY_ITEM_2D = 0x2D,
-	KEY_ITEM_2E = 0x2E,
-	KEY_ITEM_2F = 0x2F,
-	KEY_ITEM_30 = 0x30,
-	KEY_ITEM_31 = 0x31,
-	FACECAMO_SPECIAL_SLOT = 0x37,
-	FACECAMO_LAUGHING_BEAUTY = 0x38,
-	FACECAMO_RAGE_BEAUTY = 0x39,
-	FACECAMO_CRYING_BEAUTY = 0x3A,
-	FACECAMO_SCREAMING_BEAUTY = 0x3B,
-	FACECAMO_SLOT_3C = 0x3C,
-	FACECAMO_SLOT_3D = 0x3D,
-	FACECAMO_SLOT_3E = 0x3E,
-	FACECAMO_SLOT_3F = 0x3F,
-	FACECAMO_SLOT_40 = 0x40,
-	FACECAMO_SLOT_41 = 0x41,
-	FACECAMO_SLOT_42 = 0x42,
-	FACECAMO_SLOT_43 = 0x43,
-	FACECAMO_SLOT_44 = 0x44,
-	FACECAMO_SLOT_45 = 0x45,
-	FACECAMO_SLOT_46 = 0x46,
-	FACECAMO_SLOT_47 = 0x47,
-	FACECAMO_SLOT_48 = 0x48,
-	FACECAMO_SLOT_49 = 0x49,
-	FACECAMO_SLOT_4A = 0x4A,
-	FACECAMO_SLOT_4B = 0x4B,
-	FACECAMO_SLOT_4C = 0x4C,
-	FACECAMO_SLOT_4D = 0x4D,
-	FACECAMO_SLOT_4E = 0x4E,
-	FACECAMO_SLOT_4F = 0x4F,
-	FACECAMO_SLOT_50 = 0x50,
-	FACECAMO_SLOT_51 = 0x51,
-	FACECAMO_SLOT_52 = 0x52,
-	FACECAMO_SLOT_53 = 0x53,*/
 
-	// COLLECTIBLES OR IPOD SONGS NOT SURE (0x54 - 0x62)
-	/*COLLECTIBLE_54 = 0x54,
-	COLLECTIBLE_55 = 0x55,
-	COLLECTIBLE_56 = 0x56,
-	COLLECTIBLE_57 = 0x57,
-	COLLECTIBLE_58 = 0x58,
-	COLLECTIBLE_59 = 0x59,
-	COLLECTIBLE_5A = 0x5A,
-	COLLECTIBLE_5B = 0x5B,
-	COLLECTIBLE_5C = 0x5C,
-	COLLECTIBLE_5D = 0x5D,
-	COLLECTIBLE_5E = 0x5E,
-	COLLECTIBLE_5F = 0x5F,
-	ENDGAME_UNLOCK_60 = 0x60,
-	ENDGAME_UNLOCK_61 = 0x61,
-	ENDGAME_UNLOCK_62 = 0x62*/
+	// DOLLS AND SPECIAL EQUIPMENT
+	FROG_SOLDIER_DOLL = 0x37,
+	LAUGHING_OCTOPUS_DOLL = 0x38,
+	RAGING_RAVEN_DOLL = 0x39,
+	CRYING_WOLF_DOLL = 0x3A,
+	SCREAMING_MANTIS_DOLL = 0x3B,
+	BATTERY = 0x3C,
+
+	// IPOD SONGS (LOCKED/ACQUIRABLE TRACKS)
+	WARHEAD_STORAGE = 0x3D,
+	YELL_DEAD_CELL = 0x3E,
+	MGS_MAIN_THEME_DOCUMENT_REMIX = 0x3F,
+	ON_ALERT = 0x40,
+	BON_DANCE = 0x41,
+	SAILOR = 0x42,
+	SHOW_TIME = 0x43,
+	OLD_LA_2040 = 0x44,
+	POLICENAUTS_END_TITLE = 0x45,
+	MGS4_LOVE_THEME_ACTION_VERSION = 0x46,
+	LUNAR_KNIGHTS_MAIN_THEME = 0x47,
+	FLOWING_DESTINY = 0x48,
+	BEYOND_THE_BOUNDS = 0x49,
+	INORI_NO_UTA = 0x4A,
+	BIO_HAZARD = 0x4B,
+	ONE_NIGHT_IN_NEO_KOBE_CITY = 0x4C,
+	THEME_OF_SOLID_SNAKE = 0x4D,
+	ZANZIBARLAND_BREEZE = 0x4E,
+	METAL_GEAR_20_YEARS_HISTORY_PART_2 = 0x4F,
+	METAL_GEAR_20_YEARS_HISTORY_PART_3 = 0x50,
+	BIG_BOSS_SONG = 0x51,
+	THE_ESSENCE_OF_VINCE = 0x52,
+	TEST_SUBJECTS_DUALITY = 0x53,
+	THEME_OF_TARA = 0x54,
+	SUBSISTENCE_ACTION = 0x55,
+	SHIN_BOKURA_NO_TAIYOU_THEME = 0x56,
+	MPO_PLUS_THEME = 0x57,
+	THE_FURY = 0x58,
+	LEVEL_3_WARNING = 0x59,
+	THE_BEST_IS_YET_TO_COME = 0x5A,
+	ROCK_ME_BABY = 0x5B,
+	DESTINYS_CALL = 0x5C,
+	BOKTAI_2_THEME = 0x5D,
+	SNAKE_EATER = 0x5E,
+	GEKKO = 0x5F,
+	DESPERATE_CHASE = 0x60,
+	MIDNIGHT_SHADOW = 0x61,
+	MOBS_ALIVE = 0x62,
 };
 
 enum AttachmentID : int
@@ -822,32 +828,7 @@ static const std::vector<InventoryCategory> g_AllCategories = {
 			// don't know emp grenade ID yet
 		}
 	},
-	
-	// --- ITEMS ---
-	{
-		"Items",
-		{
-			{"RATION", ItemID::RATION, false},
-			{"NOODLES", ItemID::NOODLES, false},
-			{"REGAIN (R)", ItemID::REGAIN_R, false},
-			{"PENTAZEMIN", ItemID::PENTAZEMIN, false},
-			{"COMPRESS", ItemID::COMPRESS, false},
-			{"SOLID EYE", ItemID::SOLID_EYE, false},
-			{"METAL GEAR MK II", ItemID::METAL_GEAR_MK_II, false},
-			{"CAMERA", ItemID::CAMERA, false},
-			{"CARDBOARD BOX", ItemID::CARDBOARD_BOX, false},
-			{"DRUM CAN", ItemID::DRUM_CAN, false},
-			{"IPOD", ItemID::IPOD, false},
-			{"SIGNAL INT.", ItemID::SIGNAL_INT, false},
-			{"CIGS", ItemID::CIGS, false},
-			{"MUNA", ItemID::MUNA, false},
-			{"BANDANA", ItemID::BANDANA, false},
-			{"STEALTH", ItemID::STEALTH, false},
-			{"SYRINGE", ItemID::SYRINGE, false},
-			{"S. PLUG", ItemID::S_PLUG, false}
-		}
-	},
-	
+
 	// --- ATTACHMENTS ---
 	{
 		"Attachments",
@@ -873,11 +854,50 @@ static const std::vector<InventoryCategory> g_AllCategories = {
 		}
 	},
 	
+	// --- ITEMS ---
+	{
+		"Items",
+		{
+			{"RATION", ItemID::RATION, false},
+			{"NOODLES", ItemID::NOODLES, false},
+			{"REGAIN (R)", ItemID::REGAIN_R, false},
+			{"PENTAZEMIN", ItemID::PENTAZEMIN, false},
+			{"COMPRESS", ItemID::COMPRESS, false},
+			{"SOLID EYE", ItemID::SOLID_EYE, false},
+			{"METAL GEAR MK II", ItemID::METAL_GEAR_MK_II, false},
+			{"CAMERA", ItemID::CAMERA, false},
+			{"CARDBOARD BOX", ItemID::CARDBOARD_BOX, false},
+			{"DRUM CAN", ItemID::DRUM_CAN, false},
+			{"IPOD", ItemID::IPOD, false},
+			{"SIGNAL INT.", ItemID::SIGNAL_INT, false},
+			{"CIGS", ItemID::CIGS, false},
+			{"MUNA", ItemID::MUNA, false},
+			{"BANDANA", ItemID::BANDANA, false},
+			{"STEALTH", ItemID::STEALTH, false},
+			{"SYRINGE", ItemID::SYRINGE, false},
+			{"S. PLUG", ItemID::S_PLUG, false}
+		}
+	},
+
+	// --- SPECIAL EQUIPMENT ---
+	{
+		"Special Equipment",
+		{
+			{"BINOCULARS", ItemID::BINOCULARS, false},
+			{"SUPER SCANNING PLUG", ItemID::SUPER_SCANNING_PLUG, false},
+			{"FACE CAMO EQUIPMENT", ItemID::FACE_CAMO_EQUIPMENT, false},
+			{"ENHANCED NIGHT VISION GOGGLES", ItemID::ENHANCED_NIGHT_VISION_GOGGLES, false},
+			{"KEROTAN", ItemID::KEROTAN, false},
+			{"GA-KO", ItemID::GA_KO, false},
+			{"OCTOCAMO", ItemID::OCTOCAMO, false},
+			{"BATTERY", ItemID::BATTERY, false}
+		}
+	},
+	
 	// --- DISGUISES ---
 	{
 		"Disguises",
 		{
-			//{"Bodycombat Suit", ItemID::BODYCOMBAT_SUIT, false},
 			{"Middle East Disguise", ItemID::DISGUISE_M_E, false},
 			{"South America Disguise", ItemID::DISGUISE_S_A, false},
 			{"Eastern Europe Disguise", ItemID::DISGUISE_E_E, false},
@@ -911,78 +931,117 @@ static const std::vector<InventoryCategory> g_AllCategories = {
 	{
 		"Command Vests",
 		{
+			{"Khaki Vest", ItemID::KHAKI_VEST, false},
+			{"Olive Drab Vest", ItemID::OLIVE_DRAB_VEST, false},
+			{"Black Vest", ItemID::BLACK_VEST, false},
+			{"Gray Vest", ItemID::GRAY_VEST, false},
+			{"Navy Blue Vest", ItemID::NAVY_BLUE_VEST, false},
 			{"Green Vest", ItemID::GREEN_VEST, false},
 			{"Blue Vest", ItemID::BLUE_VEST, false},
 			{"Red Vest", ItemID::RED_VEST, false},
 			{"Orange Vest", ItemID::ORANGE_VEST, false},
 			{"Tan Vest", ItemID::TAN_VEST, false}
 		}
-	}
+	},
 
-	/*{
-		"Collectibles, iPod songs, or other stuff. not sure yet what these are",
+	// --- DOLLS ---
+	{
+		"Dolls",
 		{
-			{"FaceCamo (Normal)", ItemID::FACECAMO_NORMAL, false},
-			{"Young Snake FaceCamo", ItemID::FACECAMO_YOUNG_SNAKE, false},
-			{"Young Snake w/ Bandana FaceCamo", ItemID::FACECAMO_YOUNG_SNAKE_BANDANA, false},
-			{"Raiden FaceCamo", ItemID::FACECAMO_RAIDEN, false},
-			{"Big Boss FaceCamo", ItemID::FACECAMO_BIG_BOSS, false},
-			{"Special Camo Slot", ItemID::FACECAMO_SPECIAL_SLOT, false},
-			{"Laughing Beauty Mask", ItemID::FACECAMO_LAUGHING_BEAUTY, false},
-			{"Rage Beauty Mask", ItemID::FACECAMO_RAGE_BEAUTY, false},
-			{"Crying Beauty Mask", ItemID::FACECAMO_CRYING_BEAUTY, false},
-			{"Screaming Beauty Mask", ItemID::FACECAMO_SCREAMING_BEAUTY, false},
-			{"FaceCamo Slot 0x3C", ItemID::FACECAMO_SLOT_3C, false},
-			{"FaceCamo Slot 0x3D", ItemID::FACECAMO_SLOT_3D, false},
-			{"FaceCamo Slot 0x3E", ItemID::FACECAMO_SLOT_3E, false},
-			{"FaceCamo Slot 0x3F", ItemID::FACECAMO_SLOT_3F, false},
-			{"FaceCamo Slot 0x40", ItemID::FACECAMO_SLOT_40, false},
-			{"FaceCamo Slot 0x41", ItemID::FACECAMO_SLOT_41, false},
-			{"FaceCamo Slot 0x42", ItemID::FACECAMO_SLOT_42, false},
-			{"FaceCamo Slot 0x43", ItemID::FACECAMO_SLOT_43, false},
-			{"FaceCamo Slot 0x44", ItemID::FACECAMO_SLOT_44, false},
-			{"FaceCamo Slot 0x45", ItemID::FACECAMO_SLOT_45, false},
-			{"FaceCamo Slot 0x46", ItemID::FACECAMO_SLOT_46, false},
-			{"FaceCamo Slot 0x47", ItemID::FACECAMO_SLOT_47, false},
-			{"FaceCamo Slot 0x48", ItemID::FACECAMO_SLOT_48, false},
-			{"FaceCamo Slot 0x49", ItemID::FACECAMO_SLOT_49, false},
-			{"FaceCamo Slot 0x4A", ItemID::FACECAMO_SLOT_4A, false},
-			{"FaceCamo Slot 0x4B", ItemID::FACECAMO_SLOT_4B, false},
-			{"FaceCamo Slot 0x4C", ItemID::FACECAMO_SLOT_4C, false},
-			{"FaceCamo Slot 0x4D", ItemID::FACECAMO_SLOT_4D, false},
-			{"FaceCamo Slot 0x4E", ItemID::FACECAMO_SLOT_4E, false},
-			{"FaceCamo Slot 0x4F", ItemID::FACECAMO_SLOT_4F, false},
-			{"FaceCamo Slot 0x50", ItemID::FACECAMO_SLOT_50, false},
-			{"FaceCamo Slot 0x51", ItemID::FACECAMO_SLOT_51, false},
-			{"FaceCamo Slot 0x52", ItemID::FACECAMO_SLOT_52, false},
-			{"FaceCamo Slot 0x53", ItemID::FACECAMO_SLOT_53, false}
-
-			{"Collectible Slot 0x54", ItemID::COLLECTIBLE_54, false},
-			{"Collectible Slot 0x55", ItemID::COLLECTIBLE_55, false},
-			{"Collectible Slot 0x56", ItemID::COLLECTIBLE_56, false},
-			{"Collectible Slot 0x57", ItemID::COLLECTIBLE_57, false},
-			{"Collectible Slot 0x58", ItemID::COLLECTIBLE_58, false},
-			{"Collectible Slot 0x59", ItemID::COLLECTIBLE_59, false},
-			{"Collectible Slot 0x5A", ItemID::COLLECTIBLE_5A, false},
-			{"Collectible Slot 0x5B", ItemID::COLLECTIBLE_5B, false},
-			{"Collectible Slot 0x5C", ItemID::COLLECTIBLE_5C, false},
-			{"Collectible Slot 0x5D", ItemID::COLLECTIBLE_5D, false},
-			{"Collectible Slot 0x5E", ItemID::COLLECTIBLE_5E, false},
-			{"Collectible Slot 0x5F", ItemID::COLLECTIBLE_5F, false},
-			{"Endgame Unlock 0x60", ItemID::ENDGAME_UNLOCK_60, false},
-			{"Endgame Unlock 0x61", ItemID::ENDGAME_UNLOCK_61, false},
-			{"Endgame Unlock 0x62", ItemID::ENDGAME_UNLOCK_62, false}
+			{"Frog Soldier Doll", ItemID::FROG_SOLDIER_DOLL, false},
+			{"Laughing Octopus Doll", ItemID::LAUGHING_OCTOPUS_DOLL, false},
+			{"Raging Raven Doll", ItemID::RAGING_RAVEN_DOLL, false},
+			{"Crying Wolf Doll", ItemID::CRYING_WOLF_DOLL, false},
+			{"Screaming Mantis Doll", ItemID::SCREAMING_MANTIS_DOLL, false}
 		}
-	}*/
+	},
+
+	// --- IPOD SONGS ---
+	{
+		"iPod Songs",
+		{
+			{"Warhead Storage", ItemID::WARHEAD_STORAGE, false},
+			{"Yell \"Dead Cell\"", ItemID::YELL_DEAD_CELL, false},
+			{"Metal Gear Solid Main Theme (The Document Remix)", ItemID::MGS_MAIN_THEME_DOCUMENT_REMIX, false},
+			{"On Alert", ItemID::ON_ALERT, false},
+			{"Bon Dance", ItemID::BON_DANCE, false},
+			{"Sailor", ItemID::SAILOR, false},
+			{"Show Time", ItemID::SHOW_TIME, false},
+			{"Old L.A. 2040", ItemID::OLD_LA_2040, false},
+			{"POLICENAUTS End Title", ItemID::POLICENAUTS_END_TITLE, false},
+			{"MGS4 Love Theme (Action Version)", ItemID::MGS4_LOVE_THEME_ACTION_VERSION, false},
+			{"Lunar Knights Main Theme", ItemID::LUNAR_KNIGHTS_MAIN_THEME, false},
+			{"flowing destiny", ItemID::FLOWING_DESTINY, false},
+			{"Beyond the Bounds", ItemID::BEYOND_THE_BOUNDS, false},
+			{"Inori no Uta", ItemID::INORI_NO_UTA, false},
+			{"Bio Hazard", ItemID::BIO_HAZARD, false},
+			{"One Night in Neo Kobe City", ItemID::ONE_NIGHT_IN_NEO_KOBE_CITY, false},
+			{"Theme of Solid Snake", ItemID::THEME_OF_SOLID_SNAKE, false},
+			{"Zanzibarland Breeze", ItemID::ZANZIBARLAND_BREEZE, false},
+			{"Metal Gear 20 Years History (Part 2)", ItemID::METAL_GEAR_20_YEARS_HISTORY_PART_2, false},
+			{"Metal Gear 20 Years History (Part 3)", ItemID::METAL_GEAR_20_YEARS_HISTORY_PART_3, false},
+			{"Big Boss", ItemID::BIG_BOSS_SONG, false},
+			{"The Essence of Vince", ItemID::THE_ESSENCE_OF_VINCE, false},
+			{"Test Subjects Duality", ItemID::TEST_SUBJECTS_DUALITY, false},
+			{"Theme of Tara", ItemID::THEME_OF_TARA, false},
+			{"Subsistence Action", ItemID::SUBSISTENCE_ACTION, false},
+			{"Shin Bokura no Taiyou Theme", ItemID::SHIN_BOKURA_NO_TAIYOU_THEME, false},
+			{"MPO+ Theme", ItemID::MPO_PLUS_THEME, false},
+			{"The Fury", ItemID::THE_FURY, false},
+			{"Level 3 Warning", ItemID::LEVEL_3_WARNING, false},
+			{"The Best Is Yet To Come", ItemID::THE_BEST_IS_YET_TO_COME, false},
+			{"Rock Me Baby", ItemID::ROCK_ME_BABY, false},
+			{"Destiny's Call ~ Break for the Fortress", ItemID::DESTINYS_CALL, false},
+			{"Boktai 2 Theme", ItemID::BOKTAI_2_THEME, false},
+			{"Snake Eater", ItemID::SNAKE_EATER, false},
+			{"Gekko", ItemID::GEKKO, false},
+			{"Desperate Chase", ItemID::DESPERATE_CHASE, false},
+			{"Midnight Shadow", ItemID::MIDNIGHT_SHADOW, false},
+			{"Mobs Alive", ItemID::MOBS_ALIVE, false}
+		}
+	}
 };
 
 // Acquire weapon and change state function
-typedef void(__fastcall* _Acquire_Weapon)(int weapon_ID, int weapon_state, float pickup_state_scalar);
+typedef int(__fastcall* _Acquire_Weapon)(int weapon_ID, int weapon_state, float pickup_state_scalar);
 _Acquire_Weapon Acquire_Weapon;
+
+// First-acquisition bookkeeping and HUD notification functions.
+typedef void(__fastcall* _Mark_Weapon_Discovered)(int weapon_ID);
+typedef int(__fastcall* _Queue_Acquisition_Notification)(int acquisition_type, int entry_ID);
+_Mark_Weapon_Discovered Mark_Weapon_Discovered;
+_Queue_Acquisition_Notification Queue_Acquisition_Notification;
+
+constexpr uintptr_t InventoryStatePointerOffset = 0x1C28B28;
+constexpr uintptr_t ItemDiscoveredBitsOffset = 0xB00;
+
+bool Is_Weapon_In_Inventory(int weaponID)
+{
+	if (weaponID < 0 || weaponID > 0x5E)
+		return false;
+
+	uintptr_t baseArray = moduleBase + 0x1D82560;
+	uintptr_t weaponStruct = baseArray + (static_cast<uintptr_t>(weaponID) * 0x50);
+	const uint16_t state = *reinterpret_cast<uint16_t*>(weaponStruct + 0x2A);
+	return state != WeaponState::Unacquire_Weapon && state != 0xFFFF;
+}
+
+void Mark_Item_Discovered(int itemID)
+{
+	if (itemID < 0 || itemID > 0x60)
+		return;
+
+	uintptr_t inventoryState = *reinterpret_cast<uintptr_t*>(moduleBase + InventoryStatePointerOffset);
+	if (inventoryState == 0)
+		return;
+
+	auto bitset = reinterpret_cast<uint32_t*>(inventoryState + ItemDiscoveredBitsOffset);
+	bitset[itemID >> 5] |= 1u << (itemID & 31);
+}
 
 void Force_Weapon_State(int weaponID, uint16_t newState)
 {
-	if (weaponID > 0x5E) return;
+	if (weaponID < 0 || weaponID > 0x5E) return;
 
 	uintptr_t baseArray = moduleBase + 0x1D82560;
 	uintptr_t weaponStruct = baseArray + (static_cast<uintptr_t>(weaponID) * 0x50);
@@ -990,10 +1049,30 @@ void Force_Weapon_State(int weaponID, uint16_t newState)
 	*reinterpret_cast<uint16_t*>(weaponStruct + 0x2A) = newState;
 }
 
-void Give_Weapon(int weaponID, WORD weapon_state)
+void Give_Weapon(int weaponID, WORD weapon_state, bool showFirstAcquisitionNotification = false)
 {
+	if (weaponID < 0 || weaponID > 0x5E)
+		return;
+
+	const bool isAcquiring = weapon_state != WeaponState::Unacquire_Weapon && weapon_state != 0xFFFF;
+	const bool shouldNotify = showFirstAcquisitionNotification &&
+		isAcquiring &&
+		!Is_Weapon_In_Inventory(weaponID);
+
 	Acquire_Weapon(weaponID, weapon_state, 1.0f);
 	Force_Weapon_State(weaponID, weapon_state);
+
+	// Silent bulk grants still need the game's discovered flag set so a later
+	// normal pickup does not present this as a new weapon.
+	if (isAcquiring)
+	{
+		Mark_Weapon_Discovered(weaponID);
+	}
+
+	if (shouldNotify)
+	{
+		Queue_Acquisition_Notification(2, weaponID); // 2 = weapon
+	}
 }
 
 void Give_All_Weapons()
@@ -1057,7 +1136,7 @@ void Give_All_Bullets()
 }
 
 // Give Item function
-typedef void(__fastcall* _Acquire_Item)(int item_ID, uint16_t item_amount);
+typedef int(__fastcall* _Acquire_Item)(int item_ID, uint16_t item_amount);
 _Acquire_Item Acquire_Item;
 
 bool Is_Consumable_Item(int itemID)
@@ -1067,6 +1146,22 @@ bool Is_Consumable_Item(int itemID)
 		itemID == ItemID::REGAIN_R ||
 		itemID == ItemID::PENTAZEMIN ||
 		itemID == ItemID::COMPRESS;
+}
+
+uint16_t Get_Item_Quantity(int itemID)
+{
+	if (itemID < 0 || itemID > 0x62)
+		return 0;
+
+	uintptr_t baseArray = moduleBase + 0x1D84310;
+	uintptr_t itemAddress = baseArray + (static_cast<uintptr_t>(itemID) * 0x48);
+	return *reinterpret_cast<uint16_t*>(itemAddress + 0x14);
+}
+
+bool Is_Item_In_Inventory(int itemID)
+{
+	const uint16_t quantity = Get_Item_Quantity(itemID);
+	return quantity != 0 && quantity != 0xFFFF;
 }
 
 void Set_Item_Quantity(int itemID, uint16_t newQuantity)
@@ -1089,12 +1184,32 @@ void Set_Item_Quantity(int itemID, uint16_t newQuantity)
 	*reinterpret_cast<uint16_t*>(itemAddress + 0x14) = newQuantity;
 }
 
-void Give_Item(int itemID, uint16_t item_amount)
+void Give_Item(int itemID, uint16_t item_amount, bool showFirstAcquisitionNotification = false)
 {
+	if (itemID < 0 || itemID > 0x62)
+		return;
+
+	const bool isAcquiring = item_amount != 0;
+	const bool shouldNotify = showFirstAcquisitionNotification &&
+		isAcquiring &&
+		!Is_Item_In_Inventory(itemID);
+
 	uint16_t acquireAmount = Is_Consumable_Item(itemID) ? item_amount : 1;
 
 	Acquire_Item(itemID, acquireAmount);
 	Set_Item_Quantity(itemID, item_amount);
+
+	// Keep the persistent discovery state consistent even when Give All is
+	// intentionally silent. This prevents future world pickups from appearing new.
+	if (isAcquiring)
+	{
+		Mark_Item_Discovered(itemID);
+	}
+
+	if (shouldNotify)
+	{
+		Queue_Acquisition_Notification(0, itemID); // 0 = item
+	}
 }
 
 void Give_All_Items()
@@ -1132,13 +1247,11 @@ void Give_All_Consumables()
 	}
 }
 
-void Give_All_Apparel()
+void Give_All_Items_In_Category(const char* categoryName)
 {
 	for (const auto& category : g_AllCategories)
 	{
-		if (category.categoryName == "Disguises" ||
-			category.categoryName == "FaceCamos" ||
-			category.categoryName == "Command Vests")
+		if (category.categoryName == std::string(categoryName))
 		{
 			for (const auto& entry : category.entries)
 			{
@@ -1146,6 +1259,7 @@ void Give_All_Apparel()
 
 				Give_Item(entry.id, 1);
 			}
+			return;
 		}
 	}
 }
@@ -1153,6 +1267,20 @@ void Give_All_Apparel()
 bool Is_Attachment_Category(size_t categoryIdx)
 {
 	return (categoryIdx < g_AllCategories.size()) && (g_AllCategories[categoryIdx].categoryName == std::string("Attachments"));
+}
+
+bool Is_Weapon_Subcategory(size_t categoryIdx)
+{
+	if (categoryIdx >= g_AllCategories.size())
+		return false;
+
+	const std::string categoryName = g_AllCategories[categoryIdx].categoryName;
+	return categoryName == "Handguns" ||
+		categoryName == "Submachine Guns" ||
+		categoryName == "Rifles" ||
+		categoryName == "Other Firearms" ||
+		categoryName == "Explosives" ||
+		categoryName == "Etc.";
 }
 
 int Get_Suppressor_Bullet_ID(int weaponAttachmentID)
@@ -1290,6 +1418,9 @@ bool get_present_pointer()
 
 	// acquire weapon & change state call
 	Acquire_Weapon = (_Acquire_Weapon)(moduleBase + 0x6DC30);
+	// first-acquisition bookkeeping and HUD notification calls
+	Mark_Weapon_Discovered = (_Mark_Weapon_Discovered)(moduleBase + 0x8BEFE0);
+	Queue_Acquisition_Notification = (_Queue_Acquisition_Notification)(moduleBase + 0x4B7120);
 	// acquire bullet (ammo) and set amount call
 	Acquire_Bullet = (_Acquire_Bullet)(moduleBase + 0x6A700);
 	// acquire item and set amount call
@@ -2268,10 +2399,33 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					ImGui::Text("Get Any Item");
 					ImGui::Text("Select Category");
 					ImGui::SetNextItemWidth(450.0f * scale);
-					if (ImGui::BeginCombo("##MasterCategoryCombo", g_AllCategories[masterCategoryIdx].categoryName))
+					bool isWeaponSubcategory = Is_Weapon_Subcategory(masterCategoryIdx);
+					const char* categoryPreview = isWeaponSubcategory ? "Weapons" : g_AllCategories[masterCategoryIdx].categoryName;
+					if (ImGui::BeginCombo("##MasterCategoryCombo", categoryPreview))
 					{
+						if (ImGui::Selectable("Weapons", isWeaponSubcategory))
+						{
+							if (!isWeaponSubcategory)
+							{
+								for (size_t i = 0; i < g_AllCategories.size(); ++i)
+								{
+									if (Is_Weapon_Subcategory(i))
+									{
+										masterCategoryIdx = static_cast<int>(i);
+										break;
+									}
+								}
+								masterItemIdx = 0;
+								masterFilter.Clear();
+							}
+						}
+						if (isWeaponSubcategory) ImGui::SetItemDefaultFocus();
+
 						for (size_t i = 0; i < g_AllCategories.size(); ++i)
 						{
+							if (Is_Weapon_Subcategory(i))
+								continue;
+
 							bool is_selected = (masterCategoryIdx == static_cast<int>(i));
 							if (ImGui::Selectable(g_AllCategories[i].categoryName, is_selected))
 							{
@@ -2285,6 +2439,34 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							if (is_selected) ImGui::SetItemDefaultFocus();
 						}
 						ImGui::EndCombo();
+					}
+
+					isWeaponSubcategory = Is_Weapon_Subcategory(masterCategoryIdx);
+					if (isWeaponSubcategory)
+					{
+						ImGui::Text("Select Weapon Category");
+						ImGui::SetNextItemWidth(450.0f * scale);
+						if (ImGui::BeginCombo("##MasterWeaponCategoryCombo", g_AllCategories[masterCategoryIdx].categoryName))
+						{
+							for (size_t i = 0; i < g_AllCategories.size(); ++i)
+							{
+								if (!Is_Weapon_Subcategory(i))
+									continue;
+
+								bool is_selected = (masterCategoryIdx == static_cast<int>(i));
+								if (ImGui::Selectable(g_AllCategories[i].categoryName, is_selected))
+								{
+									if (masterCategoryIdx != static_cast<int>(i))
+									{
+										masterCategoryIdx = static_cast<int>(i);
+										masterItemIdx = 0;
+										masterFilter.Clear();
+									}
+								}
+								if (is_selected) ImGui::SetItemDefaultFocus();
+							}
+							ImGui::EndCombo();
+						}
 					}
 
 					const auto& activeCategory = g_AllCategories[masterCategoryIdx];
@@ -2365,13 +2547,13 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					{
 						if (isAttachmentCategory && !selectedEntry.isWeapon)
 						{
-							Give_Weapon(selectedEntry.id, 2);
+							Give_Weapon(selectedEntry.id, 2, true);
 							Give_Bullet(Get_Suppressor_Bullet_ID(selectedEntry.id), bulletQuantity);
 						}
 						else if (selectedEntry.isWeapon)
 						{
 							uint16_t targetState = static_cast<uint16_t>(w_StateOptions[masterWeaponStateIdx].stateValue);
-							Give_Weapon(selectedEntry.id, targetState);
+							Give_Weapon(selectedEntry.id, targetState, true);
 						}
 						else if (isBulletCategory)
 						{
@@ -2380,7 +2562,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						else
 						{
 							uint16_t amountToGive = Is_Consumable_Item(selectedEntry.id) ? static_cast<uint16_t>(itemQuantity) : 1;
-							Give_Item(selectedEntry.id, amountToGive);
+							Give_Item(selectedEntry.id, amountToGive, true);
 						}
 
 						PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
@@ -2441,13 +2623,14 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					else
 					{
-						if (ImGui::Button("Give All Apparel"))
+						const std::string giveAllLabel = "Give All " + std::string(activeCategory.categoryName);
+						if (ImGui::Button(giveAllLabel.c_str()))
 						{
-							Give_All_Apparel();
+							Give_All_Items_In_Category(activeCategory.categoryName);
 							PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 						}
 						ImGui::SameLine();
-						HelpMarker("Gives all Disguises, FaceCamos, and Command Vests");
+						HelpMarker("Gives every entry in this category without queuing acquisition notifications");
 					}
 					ImGui::PopID();
 
