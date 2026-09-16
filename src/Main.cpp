@@ -1852,6 +1852,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 				
 		if (ImGui::Begin("Metal Gear Solid 4: Guns of the Patriots (ImGui Trainer)", NULL, ImGuiWindowFlags_NoCollapse))
 		{
+			fontManager.PushContentTextColor();
 			
 			float defaultHeight = ImGui::GetFrameHeight();
 			float scale = fontManager.GetCurrentFontSize() / 35.0f;
@@ -2553,12 +2554,6 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					ImGui::EndTabItem();
 				}
 
-				if (ImGui::BeginTabItem("Notes"))
-				{
-					ImGui::Text("Check the corresponding box for any player stat (psyche, stress, etc) or item (ration, noodles, etc) to freeze the value");
-					ImGui::EndTabItem();
-				}
-				
 				if (ImGui::BeginTabItem("Misc"))
 				{
 					fontManager.FontCombo(dll_handle);
@@ -2566,8 +2561,15 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					ImGui::EndTabItem();
 				}
 
+				if (ImGui::BeginTabItem("Notes"))
+				{
+					ImGui::Text("Check the corresponding box for any player stat (psyche, stress, etc) or item (ration, noodles, etc) to freeze the value");
+					ImGui::EndTabItem();
+				}
+
 				ImGui::EndTabBar();
 			}
+			ImGui::PopStyleColor();
 			ImGui::PopStyleColor(appearanceStyleColorCount);
 
 			ImGui::End();
