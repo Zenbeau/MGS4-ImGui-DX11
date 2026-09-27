@@ -60,6 +60,7 @@ uintptr_t beautyStressOffset{};
 uintptr_t weaponArrayBase{};
 uintptr_t ammoArrayBase{};
 uintptr_t itemArrayBase{};
+uintptr_t goldCamoFlag{};
 uintptr_t runGclScriptAddress{};
 uintptr_t registerActorAddress{};
 uintptr_t restoreActorVitalsAddress{};
@@ -1427,6 +1428,8 @@ struct InventoryEntry {
 	bool isWeapon;
 };
 
+constexpr int GoldCamoMenuID = -1; // Saved-data bonus flag, not an inventory item.
+
 struct InventoryCategory {
 	const char* categoryName;
 	std::vector<InventoryEntry> entries;
@@ -1688,6 +1691,7 @@ static const std::vector<InventoryCategory> g_AllCategories = {
 			{"KEROTAN", ItemID::KEROTAN, false},
 			{"GA-KO", ItemID::GA_KO, false},
 			{"OCTOCAMO", ItemID::OCTOCAMO, false},
+			{"GOLDCAMO", GoldCamoMenuID, false},
 			{"BATTERY", ItemID::BATTERY, false}
 		}
 	},
@@ -2066,6 +2070,12 @@ void Give_Item(int itemID, uint16_t item_amount, bool showFirstAcquisitionNotifi
 	}
 }
 
+void Unlock_GoldCamo()
+{
+	if (goldCamoFlag)
+		*reinterpret_cast<uint8_t*>(goldCamoFlag) = 1;
+}
+
 void Give_All_Items()
 {
 	for (const auto& category : g_AllCategories)
@@ -2110,6 +2120,11 @@ void Give_All_Items_In_Category(const char* categoryName)
 			for (const auto& entry : category.entries)
 			{
 				if (entry.isWeapon) continue;
+				if (entry.id == GoldCamoMenuID)
+				{
+					Unlock_GoldCamo();
+					continue;
+				}
 
 				Give_Item(entry.id, 1);
 			}
@@ -2360,8 +2375,10 @@ bool get_present_pointer()
 	const uintptr_t targetFpsSite = FindAob("40 55 48 8B EC 48 83 EC 50 8B 05 ?? ?? ?? ?? 83 F8 FF 0F 85 ?? ?? ?? ?? E8 ?? ?? ?? ?? 3D 80 00 00 00");
 	const uintptr_t demoUpdateSite = FindAob("48 89 5C 24 20 55 56 57 41 54 41 57 48 83 EC 40 48 8B 1D ?? ?? ?? ?? 48 8D A9 90 00 00 00 33 F6");
 	const uintptr_t sceneMessagePollSite = FindAob("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 4C 8B E2 8B F1 E8 ?? ?? ?? ?? 85 C0");
-	if (!noReloadSite || !ammoSite || !camoEnemySite || !overdriveSite || !healthSite || !beautySite || !targetFpsSite || !demoUpdateSite || !sceneMessagePollSite)
+	const uintptr_t goldCamoGetter = FindAob("0F B6 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC C2 00 00");
+	if (!noReloadSite || !ammoSite || !camoEnemySite || !overdriveSite || !healthSite || !beautySite || !targetFpsSite || !demoUpdateSite || !sceneMessagePollSite || !goldCamoGetter)
 		return false;
+	goldCamoFlag = ReassembleRelativeTarget(goldCamoGetter, 3, 7);
 	if (std::memcmp(reinterpret_cast<const void*>(demoUpdateSite + 0x20), "\x4C\x8D\x3D", 3) != 0)
 		return false;
 	nativeSceneTick = reinterpret_cast<const volatile int32_t*>(
@@ -3397,7 +3414,11 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 					if (ImGui::Button("Apply Individual Selection"))
 					{
-						if (isAttachmentCategory && !selectedEntry.isWeapon)
+						if (selectedEntry.id == GoldCamoMenuID)
+						{
+							Unlock_GoldCamo();
+						}
+						else if (isAttachmentCategory && !selectedEntry.isWeapon)
 						{
 							const bool alreadyOwned = Is_Weapon_In_Inventory(selectedEntry.id);
 							const int ammoId = Get_Suppressor_Bullet_ID(selectedEntry.id);
