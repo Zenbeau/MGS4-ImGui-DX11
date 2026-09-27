@@ -4,21 +4,52 @@
 ALIGN 16
 
 EXTERN JumpBack7 : QWORD
-EXTERN speed1_Flag : BYTE
 EXTERN pCoords : QWORD
+EXTERN ProcessNpcSpawnQueue : PROC
 
 PlayerCoords PROC
 newmem:
-  cmp byte ptr [speed1_Flag],0
-  je originalcode
-  
   cmp dword ptr [rbx+4D0h],1
   jne originalcode
 
+  push rax
+  lea rax,[rbx+010h]
+  mov [pCoords],rax
+  pop rax
+
+  ; This hook runs in the game's player-update thread. Preserve every volatile
+  ; register used by the interrupted function while servicing queued spawns.
+  pushfq
+  push rax
   push rcx
-  lea rcx,[rbx+010h]
-  mov [pCoords],rcx
+  push rdx
+  push r8
+  push r9
+  push r10
+  push r11
+  sub rsp,80h
+  movdqu [rsp+20h],xmm0
+  movdqu [rsp+30h],xmm1
+  movdqu [rsp+40h],xmm2
+  movdqu [rsp+50h],xmm3
+  movdqu [rsp+60h],xmm4
+  movdqu [rsp+70h],xmm5
+  call ProcessNpcSpawnQueue
+  movdqu xmm0,[rsp+20h]
+  movdqu xmm1,[rsp+30h]
+  movdqu xmm2,[rsp+40h]
+  movdqu xmm3,[rsp+50h]
+  movdqu xmm4,[rsp+60h]
+  movdqu xmm5,[rsp+70h]
+  add rsp,80h
+  pop r11
+  pop r10
+  pop r9
+  pop r8
+  pop rdx
   pop rcx
+  pop rax
+  popfq
 
 originalcode:
   movss dword ptr [rbx+018h],xmm2

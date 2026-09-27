@@ -11,6 +11,8 @@ extern "C"
     
     // Infinite Health
     extern bool infiniteHP_Flag;
+    extern uintptr_t playerHealthOffset;
+    extern uintptr_t beautyStressOffset;
     extern uintptr_t JumpBack1;
 
     // One Hit Kill
@@ -25,6 +27,8 @@ extern "C"
     // No Reload
     extern bool NoReload_Flag;
     extern uintptr_t conditionaljumpA;
+    extern uintptr_t conditionaljumpAmmo;
+    extern uintptr_t noReloadData;
     extern uintptr_t JumpBack3;
     // Infinite Ammo (Firearms)
     extern bool infiniteAmmo_Flag;
@@ -38,6 +42,8 @@ extern "C"
     // Stealth Camo
     extern bool stealthCamo_Flag;
     extern uintptr_t JumpBack5;
+    extern uintptr_t JumpBack19;
+    extern uintptr_t stealthCamoDefaultBits;
     // Stealth (Overdrive)
     extern bool Stealth_Overdrive_Flag;
     extern uintptr_t JumpBack17;
@@ -83,6 +89,7 @@ extern "C"
     void InfiniteAmmoT();
 	void InfiniteSuppressors();
     void StealthCamo();
+    void StealthCamoHud();
     void NoAlerts();
     void ViewAngles();
     void PlayerCoords();

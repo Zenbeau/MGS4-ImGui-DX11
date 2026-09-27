@@ -16,7 +16,13 @@
 #include <iostream>
 #include <psapi.h>
 #include <vector>
+#include <array>
+#include <sstream>
 #include <cstdint>
+#include <atomic>
+#include <mutex>
+#include <cstring>
+#include <cstdlib>
 #include <cmath> // For sin and cos functions
 #include <mmsystem.h>  // for playing sounds
 #pragma comment(lib, "Winmm.lib")  // for playing sounds
@@ -34,9 +40,55 @@ HINSTANCE dll_handle;
 bool Detach_ImGui = false;
 bool show = false; // used to toggle menu
 
+// Custom FPS limit. Keep the edit buffer separate until Enter is pressed.
+bool customFpsEnabled = false;
+int fpsLimitInput = 60;
+int committedFpsLimit = 60;
+std::atomic<int> fpsTargetOverride{ -1 }; // -1 uses the game's original target
+float measuredGameFps = 0.0f;
+LONGLONG lastFpsPacedCounter = 0;
+LONGLONG fpsSampleStartCounter = 0;
+int fpsSampleFrameCount = 0;
+
 // Gets "mgs4.exe" base module address
 HMODULE hModule = GetModuleHandle(NULL);
 uintptr_t moduleBase = reinterpret_cast<uintptr_t>(hModule);
+
+uintptr_t playerStateSlot{};
+uintptr_t playerHealthOffset{};
+uintptr_t beautyStressOffset{};
+uintptr_t weaponArrayBase{};
+uintptr_t ammoArrayBase{};
+uintptr_t itemArrayBase{};
+uintptr_t runGclScriptAddress{};
+uintptr_t registerActorAddress{};
+uintptr_t restoreActorVitalsAddress{};
+
+struct PickupNotice
+{
+	uint32_t category{};
+	uint32_t id{};
+	uint32_t quantity{};
+	uint32_t ammoId{};
+	uint32_t reserved{};
+	uint32_t mode{};
+	uint8_t padding[9]{};
+	uint8_t flags{};
+	uint8_t trailing[6]{};
+};
+static_assert(sizeof(PickupNotice) == 0x28 && offsetof(PickupNotice, flags) == 0x21);
+
+std::mutex pickupNoticeMutex;
+std::vector<PickupNotice> pendingPickupNotices;
+std::atomic<bool> pickupNoticePending{ false };
+void ProcessPickupNotices();
+
+void ClearPickupNotices()
+{
+	std::lock_guard<std::mutex> lock(pickupNoticeMutex);
+	pendingPickupNotices.clear();
+	pickupNoticePending.store(false, std::memory_order_release);
+}
 
 // Invulnerable
 uintptr_t JumpBack0{};
@@ -47,7 +99,6 @@ uintptr_t JumpBack1{};
 bool infiniteHP_Flag{ false };
 
 // Enemy State
-bool enemy_Flag{ false };
 bool KillAllEnemies_Flag{ false };
 bool SleepAllEnemies_Flag{ false };
 uintptr_t JumpBack14{};
@@ -55,11 +106,10 @@ uintptr_t JumpBack14{};
 //bool ohk_Flag{ 0 };
 
 // player stats
-bool player_Flag{ false };
 bool toggle0{};
 static uint16_t hpValue{};
 bool toggle11{};
-static uint16_t MGR_hpValue{};
+static int MGR_hpValue{};
 bool toggle1{};
 static uint16_t psycheValue{};
 bool toggle2{};
@@ -70,7 +120,6 @@ bool toggle9{};
 static int dpValue{};
 // items
 bool items_Flag{ false };
-bool itemsAddy_Flag{ false };
 bool toggle10{};
 static uint16_t stunGValue{};
 bool toggle4{};
@@ -86,7 +135,9 @@ static uint16_t compressValue{};
 
 // No Reload
 bool NoReload_Flag{ false };
-uintptr_t conditionaljumpA{ moduleBase + 0x6E3C7 };
+uintptr_t conditionaljumpA{};
+uintptr_t conditionaljumpAmmo{};
+uintptr_t noReloadData{};
 uintptr_t JumpBack3{};
 // Infinite Ammo (Firearms)
 bool infiniteAmmo_Flag{ false };
@@ -110,10 +161,12 @@ static ImGuiTextFilter masterFilter;
 // Stealth Camo
 bool stealthCamo_Flag{};
 uintptr_t JumpBack5{};
+uintptr_t JumpBack19{};
+uintptr_t stealthCamoDefaultBits{};
 // Stealth (Overdrive)
 bool Stealth_Overdrive_Flag{ false };
 uintptr_t JumpBack17{};
-uintptr_t callback1{ moduleBase + 0xB3D490 };
+uintptr_t callback1{};
 // Stealth (Ghost)
 bool Stealth_Ghost_Flag{ false };
 uintptr_t JumpBack18{};
@@ -149,106 +202,157 @@ bool num0Last = false, num1Last = false, num2Last = false, num3Last = false, num
 bool num5Last = false, num6Last = false, num7Last = false, num8Last = false, num9Last = false;
 bool altNum0Last = false;
 
-// Function for access rights to a specific memory with specific length ... setting bytes / hook/inject
-bool Far_Hook(void* hookAddress, void* functionA, size_t len)
+struct CodePatch
 {
+	BYTE* address{};
+	std::vector<BYTE> original;
+};
 
-	if (len < 14)
+static CodePatch footstepPatch;
+static CodePatch infiniteItemsPatch;
+
+// Search only the executable's .text section and reject ambiguous signatures.
+uintptr_t FindAob(const char* pattern)
+{
+	const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(moduleBase);
+	if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE)
+		return 0;
+	const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(moduleBase + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE)
+		return 0;
+
+	std::vector<int> bytes;
+	std::istringstream input(pattern);
+	std::string token;
+	while (input >> token)
 	{
+		if (token.find('?') != std::string::npos)
+			bytes.push_back(-1);
+		else
+		{
+			char* end = nullptr;
+			const auto value = std::strtoul(token.c_str(), &end, 16);
+			if (*end || value > 0xFF)
+				return 0;
+			bytes.push_back(static_cast<int>(value));
+		}
+	}
+	if (bytes.empty())
+		return 0;
+	const auto anchor = std::find_if(bytes.begin(), bytes.end(), [](int value) { return value >= 0; });
+	if (anchor == bytes.end())
+		return 0;
+	const size_t anchorIndex = static_cast<size_t>(anchor - bytes.begin());
+
+	uintptr_t found = 0;
+	const auto sections = IMAGE_FIRST_SECTION(nt);
+	for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i)
+	{
+		if (std::memcmp(sections[i].Name, ".text", 5) != 0)
+			continue;
+		const auto start = reinterpret_cast<const BYTE*>(moduleBase + sections[i].VirtualAddress);
+		const size_t length = sections[i].Misc.VirtualSize;
+		if (length < bytes.size())
+			return 0;
+		for (size_t j = 0; j <= length - bytes.size(); ++j)
+		{
+			const auto hit = static_cast<const BYTE*>(std::memchr(start + j + anchorIndex,
+				*anchor, length - j - anchorIndex));
+			if (!hit)
+				break;
+			j = static_cast<size_t>(hit - start) - anchorIndex;
+			if (j > length - bytes.size())
+				break;
+			size_t k = 0;
+			for (; k < bytes.size(); ++k)
+				if (bytes[k] >= 0 && start[j + k] != bytes[k])
+					break;
+			if (k == bytes.size())
+			{
+				if (found)
+					return 0;
+				found = reinterpret_cast<uintptr_t>(start + j);
+			}
+		}
+	}
+	return found;
+}
+
+// CE readmem equivalent: keep the exact bytes from this build for restoration.
+std::vector<BYTE> ReadMem(uintptr_t address, size_t length)
+{
+	const auto first = reinterpret_cast<const BYTE*>(address);
+	return { first, first + length };
+}
+
+// CE reassemble equivalent for the rel32 branch/call and RIP-relative loads used below.
+uintptr_t ReassembleRelativeTarget(uintptr_t instruction, size_t displacementOffset, size_t instructionLength)
+{
+	int32_t displacement{};
+	std::memcpy(&displacement, reinterpret_cast<const void*>(instruction + displacementOffset), sizeof(displacement));
+	return instruction + instructionLength + displacement;
+}
+
+bool InstallAobHook(const char* pattern, size_t offset, size_t length, void* detour, uintptr_t& jumpBack,
+	uintptr_t* matchedSite = nullptr)
+{
+	const uintptr_t match = FindAob(pattern);
+	if (!match)
 		return false;
-	}
-
-	DWORD protection;
-	VirtualProtect(hookAddress, len, PAGE_EXECUTE_READWRITE, &protection);
-
-	memset(hookAddress, 0x00, len);
-
-	*(WORD*)hookAddress = 0x25FF; //Far jump
-	*(uintptr_t*)((uintptr_t)hookAddress + 6) = (uintptr_t)(functionA);
-
-	if (len > 14)
-	{
-		uintptr_t nop_offset = (uintptr_t)hookAddress + 14;
-
-		memset((void*)nop_offset, 0x90, len - 14);
-	}
-	FlushInstructionCache(GetCurrentProcess(), hookAddress, len);
-
-	DWORD temp;
-	VirtualProtect(hookAddress, len, protection, &temp);
-
+	const uintptr_t site = match + offset;
+	if (matchedSite)
+		*matchedSite = site;
+	const auto original = ReadMem(site, length);
+	if (MH_CreateHook(reinterpret_cast<void*>(site), detour, nullptr) != MH_OK)
+		return false;
+	jumpBack = site + original.size();
 	return true;
 }
 
-// Function for restoring bytes back 
-void setmemory_back(void* AddressHere, BYTE* value, unsigned int Length)
+bool CaptureCodePatch(const char* pattern, size_t offset, size_t length, CodePatch& patch)
 {
-	DWORD Protector;
-	VirtualProtect(AddressHere, Length, PAGE_EXECUTE_READWRITE, &Protector);
-
-	memcpy(AddressHere, value, Length); // No need to cast value to BYTE*
-	FlushInstructionCache(GetCurrentProcess(), AddressHere, Length);
-
-	DWORD Temporary;
-	VirtualProtect(AddressHere, Length, Protector, &Temporary);
+	const uintptr_t match = FindAob(pattern);
+	if (!match)
+		return false;
+	patch.address = reinterpret_cast<BYTE*>(match + offset);
+	patch.original = ReadMem(match + offset, length);
+	return true;
 }
 
-namespace mem
+void ToggleCodePatch(const CodePatch& patch, bool enabled, const BYTE* replacement)
 {
-	uintptr_t FindAddress(uintptr_t ptr, std::vector<unsigned int> offsets)
-	{
-		uintptr_t address = ptr;
-		for (unsigned int i = 0; i < offsets.size(); ++i)
-		{
-			address = *(uintptr_t*)address;
+	if (!patch.address || patch.original.empty())
+		return;
+	DWORD oldProtection{};
+	if (!VirtualProtect(patch.address, patch.original.size(), PAGE_EXECUTE_READWRITE, &oldProtection))
+		return;
+	std::memcpy(patch.address, enabled ? replacement : patch.original.data(), patch.original.size());
+	FlushInstructionCache(GetCurrentProcess(), patch.address, patch.original.size());
+	DWORD unused{};
+	VirtualProtect(patch.address, patch.original.size(), oldProtection, &unused);
+}
 
-			if (address == NULL)
-			{
-				break;
-			}
+void SetSilentFootsteps(bool enabled)
+{
+	static const BYTE replacement[] = { 0x31, 0xC0, 0x90, 0x90, 0x90 };
+	ToggleCodePatch(footstepPatch, enabled, replacement);
+}
 
-			address += offsets[i];
-		}
-		return address;
-	}
-
-	void Nop(BYTE* dst, unsigned int size)
-	{
-		DWORD oldprotect;
-		VirtualProtect(dst, size, PAGE_EXECUTE_READWRITE, &oldprotect);
-		memset(dst, 0x90, size);
-		FlushInstructionCache(GetCurrentProcess(), dst, size);
-		VirtualProtect(dst, size, oldprotect, &oldprotect);
-	}
-
-	void Patch(BYTE* dst, const BYTE* src, unsigned int size)
-	{
-		DWORD oldprotect;
-		VirtualProtect(dst, size, PAGE_EXECUTE_READWRITE, &oldprotect);
-		memcpy(dst, src, size);
-		FlushInstructionCache(GetCurrentProcess(), dst, size);
-		VirtualProtect(dst, size, oldprotect, &oldprotect);
-	}
-
-	// toggle function (helper function that handles both NOPing and restoring the bytes back)
-	void ToggleNop(BYTE* dst, const BYTE* origBytes, unsigned int size, bool enable)
-	{
-		if (enable)
-		{
-			mem::Nop(dst, size);
-		}
-		else
-		{
-			mem::Patch(dst, origBytes, size);
-		}
-	}
+void SetInfiniteItems(bool enabled)
+{
+	static const BYTE replacement[] = { 0x90, 0x90, 0x90, 0x90 };
+	ToggleCodePatch(infiniteItemsPatch, enabled, replacement);
 }
 
 void deactivate_All()
 {
+	ClearPickupNotices();
+	customFpsEnabled = false;
+	fpsTargetOverride.store(-1, std::memory_order_relaxed);
+	lastFpsPacedCounter = 0;
 	invulnerable_Flag = false;
 	//ohk_Flag = false;
-	enemy_Flag = false;
+	oht_Flag = false;
 	KillAllEnemies_Flag = false;
 	SleepAllEnemies_Flag = false;
 	infiniteHP_Flag = false;
@@ -259,10 +363,7 @@ void deactivate_All()
 	Stealth_Overdrive_Flag = false;
 	Stealth_Ghost_Flag = false;
 	speed1_Flag = false;
-	player_Flag = false;
 	items_Flag = false;
-	itemsAddy_Flag = false;
-	oht_Flag = false;
 	toggle0 = false;
 	toggle1 = false;
 	toggle2 = false;
@@ -276,15 +377,64 @@ void deactivate_All()
 	toggle10 = false;
 	toggle11 = false;
 
-	mem::Patch(
-		reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),
-		reinterpret_cast<const BYTE*>("\xE8\x1B\x31\x01\x00"),  // restore original bytes for silent footsteps stealth cheat
-		5);
+	SetSilentFootsteps(false);
+	SetInfiniteItems(false);
+}
 
-	mem::Patch(
-		reinterpret_cast<BYTE*>(moduleBase + 0x6CE3B),
-		reinterpret_cast<const BYTE*>("\x66\x89\x48\x14"),  // restore original bytes for infinite items cheat
-		4);
+uintptr_t PlayerStatAddress(uintptr_t offset)
+{
+	const uintptr_t state = playerStateSlot ? *reinterpret_cast<const uintptr_t*>(playerStateSlot) : 0;
+	return state ? state + offset : 0;
+}
+
+void DrawGeneralStats(float scale)
+{
+	struct Stat { const char* name; uintptr_t offset; ImGuiDataType type; };
+	static const Stat stats[] = {
+		{ "Completed Playthroughs", 0x0000, ImGuiDataType_U32 },
+		{ "Continues", 0x0158, ImGuiDataType_U16 },
+		{ "Total Play Time (Ticks)", 0x0168, ImGuiDataType_U32 },
+		{ "Alert Phases", 0x016E, ImGuiDataType_U16 },
+		{ "Kills", 0x0178, ImGuiDataType_U16 },
+		{ "Special Items Used (Bandana=1, Stealth Camo=2, All=3)", 0x017A, ImGuiDataType_U16 },
+		{ "CQC Uses", 0x0180, ImGuiDataType_U16 },
+		{ "Headshots", 0x0182, ImGuiDataType_U16 },
+		{ "Knife Kills", 0x0184, ImGuiDataType_U16 },
+		{ "Knife Knockouts", 0x0186, ImGuiDataType_U16 },
+		{ "Prone Side Rolls", 0x0188, ImGuiDataType_U16 },
+		{ "Forward Rolls", 0x018A, ImGuiDataType_U16 },
+		{ "Combat Highs", 0x018C, ImGuiDataType_U16 },
+		{ "Weapon Pickups", 0x018E, ImGuiDataType_U16 },
+		{ "Item Pickups", 0x0190, ImGuiDataType_U16 },
+		{ "Hold-ups", 0x0192, ImGuiDataType_U16 },
+		{ "Body Searches", 0x0194, ImGuiDataType_U16 },
+		{ "Praises", 0x0196, ImGuiDataType_U16 },
+		{ "Items Donated", 0x0198, ImGuiDataType_U16 },
+		{ "Syringe Uses", 0x019A, ImGuiDataType_U16 },
+		{ "Scanning Plug Uses", 0x019C, ImGuiDataType_U16 },
+		{ "Playboy Pages Turned", 0x019E, ImGuiDataType_U16 },
+		{ "Emotion Magazine Pages Turned", 0x01A0, ImGuiDataType_U16 },
+		{ "Crouch Time (Ticks)", 0x01A8, ImGuiDataType_U32 },
+		{ "Crawl Time (Ticks)", 0x01AC, ImGuiDataType_U32 },
+		{ "Wall-Press Time (Ticks)", 0x01B4, ImGuiDataType_U32 },
+		{ "Box/Drum Time 1 (Ticks)", 0x01B8, ImGuiDataType_U32 },
+		{ "Box/Drum Time 2 (Ticks)", 0x01BC, ImGuiDataType_U32 },
+		{ "Recovery Items Used", 0x0AE0, ImGuiDataType_U16 },
+		{ "Flashbacks Viewed", 0x5A34, ImGuiDataType_U16 }
+	};
+	if (!PlayerStatAddress(0))
+	{
+		ImGui::TextDisabled("Player statistics unavailable");
+		return;
+	}
+	for (const auto& stat : stats)
+	{
+		ImGui::SetNextItemWidth(150.0f * scale);
+		if (ImGui::InputScalar(stat.name, stat.type,
+			reinterpret_cast<void*>(PlayerStatAddress(stat.offset)),
+			nullptr, nullptr, nullptr, ImGuiInputTextFlags_EnterReturnsTrue))
+			PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+	}
 }
 
 void PlayerSpeed_Function()
@@ -334,6 +484,653 @@ void PlayerSpeed_Function()
 			*(float*)((uintptr_t)pCoords + 0x4) = posY - currentSpeed;
 		}
 	}
+}
+
+// NPC Spawner - GCL actor program hashes.
+// An actor can only be spawned safely when its archive is loaded by the current stage.
+enum class NpcProgramId : uint32_t
+{
+	MiddleEastMilitia = 0x1AD855,
+	MiddleEastOperator = 0xCE46A1,
+	MiddleEastPMC = 0x3E2D3E,
+	SouthAmericaRebel = 0xABDA77,
+	SouthAmericaPMC = 0xA64BBE,
+	EasternEuropePMC = 0x83833E,
+	HavenTrooper = 0xD0B817,
+	EventHavenTrooper = 0x2E5617,
+	EventPoweredSuitSoldier = 0xC4B5EB,
+	D9 = 0x44D7AF,
+};
+
+struct NpcDefinition
+{
+	const char* stage;
+	const char* name;
+	NpcProgramId programId;
+	bool hasSpawnProfile;
+};
+
+static constexpr NpcDefinition g_NpcDefinitions[] =
+{
+	{ "Act 1 - Middle East", "Militia", NpcProgramId::MiddleEastMilitia, false },
+	{ "Act 1 - Middle East", "Operator", NpcProgramId::MiddleEastOperator, false },
+	{ "Act 1 - Middle East", "PMC", NpcProgramId::MiddleEastPMC, false },
+	{ "Act 2 - South America", "Rebel", NpcProgramId::SouthAmericaRebel, false },
+	{ "Act 2 - South America", "PMC", NpcProgramId::SouthAmericaPMC, true },
+	{ "Act 3 - Eastern Europe", "PMC", NpcProgramId::EasternEuropePMC, false },
+	{ "Act 5 - Outer Haven", "Haven Trooper", NpcProgramId::HavenTrooper, false },
+	{ "Event / Other", "Event Haven Trooper", NpcProgramId::EventHavenTrooper, false },
+	{ "Event / Other", "Powered Suit Soldier", NpcProgramId::EventPoweredSuitSoldier, false },
+	{ "Event / Other", "Dwarf Gekko (D9)", NpcProgramId::D9, false },
+};
+
+enum class NpcSpawnStatus : uint32_t
+{
+	Idle,
+	Queued,
+	Success,
+	PlayerUnavailable,
+	ActorCaptureFailed,
+	ActorInitializationFailed,
+	UnsupportedSpawnProfile,
+};
+
+static std::atomic<bool> g_NpcSpawnRequested{ false };
+static std::atomic<uint32_t> g_QueuedNpcProgram{ static_cast<uint32_t>(NpcProgramId::SouthAmericaPMC) };
+static std::atomic<uintptr_t> g_CapturedNpcActor{ 0 };
+static std::atomic<bool> g_CaptureNpcAllocation{ false };
+static std::atomic<DWORD> g_NpcSpawnThreadId{ 0 };
+static std::atomic<NpcSpawnStatus> g_NpcSpawnStatus{ NpcSpawnStatus::Idle };
+// Seed the generated strcode from the DLL load time so hot-reloading a test DLL
+// cannot reuse the previous build's first actor identity inside the same stage.
+static std::atomic<uint32_t> g_NpcInstanceCounter{
+	(static_cast<uint32_t>(GetTickCount64()) & 0x00FFFFFEu) | 1u
+};
+static float g_NpcSpawnDistance = 1500.0f;
+static int g_SelectedNpcCategory = 1;
+static int g_SelectedNpc = 1;
+
+using GameAllocator = void* (__fastcall*)(int32_t pool, uint64_t size);
+using RunGclScript = uint64_t(__fastcall*)(uint8_t* script, void* context, uint32_t mode);
+using StageRecordLookup = void* (__fastcall*)(uint32_t recordType, uint32_t stageId, uint32_t actorIdentity);
+static GameAllocator g_OriginalGameAllocator = nullptr;
+static StageRecordLookup g_OriginalStageRecordLookup = nullptr;
+alignas(16) static uint8_t g_NpcSyntheticStagePayload[0x24]{};
+static std::atomic<uint32_t> g_NpcSyntheticStageIdentity{ 0 };
+static std::atomic<bool> g_NpcSyntheticStageRecordActive{ false };
+
+void* __fastcall HookStageRecordLookup(uint32_t recordType, uint32_t stageId, uint32_t actorIdentity)
+{
+	if (g_NpcSyntheticStageRecordActive.load(std::memory_order_acquire) &&
+		recordType == 0x0016B90D &&
+		actorIdentity == g_NpcSyntheticStageIdentity.load(std::memory_order_relaxed))
+	{
+		return g_NpcSyntheticStagePayload;
+	}
+	return g_OriginalStageRecordLookup(recordType, stageId, actorIdentity);
+}
+
+void* __fastcall HookGameAllocator(int32_t pool, uint64_t size)
+{
+	void* allocation = g_OriginalGameAllocator(pool, size);
+	if (allocation && g_CaptureNpcAllocation.load(std::memory_order_acquire) &&
+		GetCurrentThreadId() == g_NpcSpawnThreadId.load(std::memory_order_relaxed))
+	{
+		if (size == 0xE830)
+			g_CapturedNpcActor.store(reinterpret_cast<uintptr_t>(allocation), std::memory_order_release);
+	}
+	return allocation;
+}
+
+static bool IsReadableCommittedAddress(uintptr_t address)
+{
+	MEMORY_BASIC_INFORMATION memoryInfo{};
+	if (!VirtualQuery(reinterpret_cast<void*>(address), &memoryInfo, sizeof(memoryInfo)) ||
+		memoryInfo.State != MEM_COMMIT || (memoryInfo.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+	{
+		return false;
+	}
+
+	const DWORD protection = memoryInfo.Protect & 0xFF;
+	return protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+		protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE ||
+		protection == PAGE_EXECUTE_WRITECOPY;
+}
+
+struct PmcSharedContext
+{
+	uintptr_t navigationContext;
+	uintptr_t controller;
+};
+
+static bool ControllerContainsActor(uintptr_t controller, uintptr_t actor)
+{
+	if (!controller || !actor || !IsReadableCommittedAddress(controller + 0x68))
+		return false;
+
+	for (uintptr_t slot = controller + 0x30; slot <= controller + 0x60; slot += 0x10)
+	{
+		if (*reinterpret_cast<const uintptr_t*>(slot) == actor)
+			return true;
+	}
+	return false;
+}
+
+static bool ControllerHasFreeActorSlot(uintptr_t controller)
+{
+	if (!controller || !IsReadableCommittedAddress(controller + 0x68))
+		return false;
+
+	for (uintptr_t slot = controller + 0x30; slot <= controller + 0x60; slot += 0x10)
+	{
+		if (*reinterpret_cast<const uintptr_t*>(slot) == 0)
+			return true;
+	}
+	return false;
+}
+
+static PmcSharedContext FindLoadedPmcSharedContext(uintptr_t excludedActor)
+{
+	if (!excludedActor || !IsReadableCommittedAddress(excludedActor))
+		return {};
+	const uintptr_t pmcVtable = *reinterpret_cast<const uintptr_t*>(excludedActor);
+	if (!pmcVtable)
+		return {};
+	const uint8_t firstVtableByte = static_cast<uint8_t>(pmcVtable);
+	SYSTEM_INFO systemInfo{};
+	GetSystemInfo(&systemInfo);
+
+	uintptr_t queryAddress = reinterpret_cast<uintptr_t>(systemInfo.lpMinimumApplicationAddress);
+	const uintptr_t maximumAddress = reinterpret_cast<uintptr_t>(systemInfo.lpMaximumApplicationAddress);
+	while (queryAddress < maximumAddress)
+	{
+		MEMORY_BASIC_INFORMATION memoryInfo{};
+		if (!VirtualQuery(reinterpret_cast<void*>(queryAddress), &memoryInfo, sizeof(memoryInfo)))
+			break;
+
+		const uintptr_t regionStart = reinterpret_cast<uintptr_t>(memoryInfo.BaseAddress);
+		const uintptr_t regionEnd = regionStart + memoryInfo.RegionSize;
+		const DWORD protection = memoryInfo.Protect & 0xFF;
+		const bool readablePrivateRegion = memoryInfo.State == MEM_COMMIT && memoryInfo.Type == MEM_PRIVATE &&
+			!(memoryInfo.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+			(protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
+				protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY);
+
+		if (readablePrivateRegion && memoryInfo.RegionSize >= 0xE830)
+		{
+			const uint8_t* cursor = reinterpret_cast<const uint8_t*>(regionStart);
+			const uint8_t* end = reinterpret_cast<const uint8_t*>(regionEnd);
+			while (cursor < end)
+			{
+				const void* match = std::memchr(cursor, firstVtableByte, static_cast<size_t>(end - cursor));
+				if (!match)
+					break;
+
+				const uintptr_t candidate = reinterpret_cast<uintptr_t>(match);
+				cursor = reinterpret_cast<const uint8_t*>(candidate + 1);
+				if ((candidate & 7) != 0 || candidate == excludedActor || candidate + 0x4588 > regionEnd ||
+					*reinterpret_cast<const uintptr_t*>(candidate) != pmcVtable)
+				{
+					continue;
+				}
+
+				const uintptr_t navigationContext = *reinterpret_cast<const uintptr_t*>(candidate + 0x4578);
+				const uintptr_t controller = *reinterpret_cast<const uintptr_t*>(candidate + 0x4580);
+				if (*reinterpret_cast<const uintptr_t*>(candidate + 0x42B8) != 0 &&
+					*reinterpret_cast<const uintptr_t*>(candidate + 0x42C8) != 0 &&
+					navigationContext != 0 && controller != 0 &&
+					IsReadableCommittedAddress(navigationContext + 0xB30) &&
+					IsReadableCommittedAddress(controller + 0x68) &&
+					ControllerHasFreeActorSlot(controller))
+				{
+					return { navigationContext, controller };
+				}
+			}
+		}
+
+		if (regionEnd <= queryAddress)
+			break;
+		queryAddress = regionEnd;
+	}
+
+	return {};
+}
+
+extern "C" void ProcessNpcSpawnQueue()
+{
+	ProcessPickupNotices();
+	if (!g_NpcSpawnRequested.exchange(false, std::memory_order_acq_rel))
+		return;
+
+	if (!pCoords)
+	{
+		g_NpcSpawnStatus.store(NpcSpawnStatus::PlayerUnavailable, std::memory_order_release);
+		return;
+	}
+
+	// Snapshot the player transform before entering GCL. proc661 performs
+	// synchronous actor initialization that can re-enter PlayerCoords and replace
+	// the global pCoords pointer with another entity before the procedure returns.
+	const uintptr_t playerCoordsSnapshot = pCoords;
+	const float playerX = *reinterpret_cast<float*>(playerCoordsSnapshot + 0x0);
+	const float playerY = *reinterpret_cast<float*>(playerCoordsSnapshot + 0x4);
+	const float playerZ = *reinterpret_cast<float*>(playerCoordsSnapshot + 0x8);
+	float forwardX = 1.0f;
+	float forwardZ = 0.0f;
+	if (pitch)
+	{
+		forwardX = *reinterpret_cast<float*>(pitch + 0x8);
+		forwardZ = -*reinterpret_cast<float*>(pitch + 0x0);
+	}
+	const float spawnX = playerX + (forwardX * g_NpcSpawnDistance);
+	const float spawnY = playerY;
+	const float spawnZ = playerZ + (forwardZ * g_NpcSpawnDistance);
+
+	const uint32_t programId = g_QueuedNpcProgram.load(std::memory_order_relaxed) & 0x00FFFFFF;
+	uint32_t instanceId = g_NpcInstanceCounter.fetch_add(1, std::memory_order_relaxed) & 0x00FFFFFF;
+	if (instanceId == 0)
+		instanceId = 1;
+	// The lower 24 bits are a generated stage-local strcode and the high byte is
+	// the indexed-ID slot. Do not reuse [2792D5][1]: Cove Valley already owns it,
+	// so AI/registry lookups can resolve the dormant stage actor instead.
+	const uint32_t actorIdentity = 0x01000000u | instanceId;
+
+	// Rebuild Cove Valley's complete native PMC command. The actor program alone
+	// allocates an object, but omitting these stage options leaves its AI and
+	// navigation fields uninitialized.
+	std::vector<uint8_t> script;
+	std::vector<size_t> commandOffsets;
+	if (programId == static_cast<uint32_t>(NpcProgramId::SouthAmericaPMC))
+	{
+		// Invoke Cove Valley's proc661 exactly as the stage does. Calling the inner
+		// [A64BBE] command directly leaves its varbuf/localvar operands without the
+		// procedure frame required to build the model and render components.
+		//
+		// Use the original single-body Cove Valley PMC profile recovered from e8.
+		// The later varbuf[0xEC]/[13A8AE] profile (introduced in e10) is the archived
+		// build regression boundary for the extra corpse presentation. Keep the
+		// generated indexed identity while restoring the earlier model/behavior operands.
+		script =
+		{
+			0x7D, 0x2C, 0x95, 0x02,             // Call proc661; 0x2C-byte payload.
+			0x0D, 0x00, 0x00, 0x00, 0x01,       // Generated indexed actor identity.
+			0x01, 0x80, 0x3E,                   // 16000
+			0x01, 0xE0, 0x2E,                   // 12000
+			0x09, 0x30, 0x91, 0x00, 0x00,       // 37168
+			0xC4, 0xC1, 0xC1,                   // 3, 0, 0
+			0x06, 0x0E, 0x01, 0x46,             // [46010E]
+			0x06, 0x37, 0x81, 0x8A,             // [8A8137]
+			0xC6,                               // 5
+			0x06, 0xF3, 0xA0, 0xE3,             // [E3A0F3]
+			0x01, 0x58, 0x1B,                   // 7000
+			0xC4,                               // 3
+			0x08, 0x66, 0x02,                   // 614
+			0xC1, 0xC2,                         // 0, 1
+			0x00,                               // End procedure arguments.
+			0x00,                               // End standalone script.
+		};
+		script[5] = static_cast<uint8_t>(actorIdentity);
+		script[6] = static_cast<uint8_t>(actorIdentity >> 8);
+		script[7] = static_cast<uint8_t>(actorIdentity >> 16);
+		script[8] = static_cast<uint8_t>(actorIdentity >> 24);
+		commandOffsets.push_back(0);
+	}
+	else
+	{
+		g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+		return;
+	}
+
+	// The stage does not stop at proc661. It immediately binds the new actor's
+	// behavior profile, configures its navigation object, and arms that object for
+	// the navigation manager's next update. Without the arm command the entry stays
+	// at flags=0/route=null and the actor remains dormant until contact wakes it.
+	auto appendStrcode = [](std::vector<uint8_t>& output, uint32_t value)
+		{
+			output.push_back(0x06);
+			output.push_back(static_cast<uint8_t>(value));
+			output.push_back(static_cast<uint8_t>(value >> 8));
+			output.push_back(static_cast<uint8_t>(value >> 16));
+		};
+	auto indexedIdBytes = [actorIdentity]()
+		{
+			return std::vector<uint8_t>
+			{
+				0x0D,
+					static_cast<uint8_t>(actorIdentity),
+					static_cast<uint8_t>(actorIdentity >> 8),
+					static_cast<uint8_t>(actorIdentity >> 16),
+					static_cast<uint8_t>(actorIdentity >> 24),
+			};
+		};
+	auto appendParameter = [](std::vector<uint8_t>& output, char letter, uint32_t hash,
+		const std::vector<uint8_t>& values)
+		{
+			const size_t parameterSize = 4 + values.size();
+			if (parameterSize < 0x0D)
+				output.push_back(static_cast<uint8_t>(0x50 | parameterSize));
+			else
+			{
+				output.push_back(0x5D);
+				output.push_back(static_cast<uint8_t>(parameterSize));
+			}
+			output.push_back(static_cast<uint8_t>(letter));
+			output.push_back(static_cast<uint8_t>(hash));
+			output.push_back(static_cast<uint8_t>(hash >> 8));
+			output.push_back(static_cast<uint8_t>(hash >> 16));
+			output.insert(output.end(), values.begin(), values.end());
+		};
+	auto beginDirectCommand = [&script, &appendStrcode](uint32_t commandId)
+		{
+			const size_t commandOffset = script.size();
+			script.insert(script.end(), { 0x6D, 0x00, 0xC9, 0x2B, 0x08, 0x04 });
+			appendStrcode(script, commandId);
+			return commandOffset;
+		};
+	auto finishDirectCommand = [&script](size_t commandOffset, size_t expectedPayloadSize)
+		{
+			script.push_back(0x00);
+			const size_t payloadSize = script.size() - commandOffset - 2;
+			if (payloadSize != expectedPayloadSize || payloadSize > 0xFF)
+				return false;
+			script[commandOffset + 1] = static_cast<uint8_t>(payloadSize);
+			return true;
+		};
+
+	const std::vector<uint8_t> actorIdOperand = indexedIdBytes();
+	size_t commandOffset = beginDirectCommand(0x5D8043);
+	commandOffsets.push_back(commandOffset);
+	appendParameter(script, 'n', 0x389205, actorIdOperand);
+	appendParameter(script, 'p', 0x5459FB, { 0x0D, 0xDD, 0x57, 0x8A, 0x01 });
+	if (!finishDirectCommand(commandOffset, 0x1D))
+	{
+		g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+		return;
+	}
+
+	commandOffset = beginDirectCommand(0x0FAB73);
+	commandOffsets.push_back(commandOffset);
+	appendParameter(script, 'e', 0x88A21F, actorIdOperand);
+	appendParameter(script, 't', 0x55F950, { 0x06, 0x34, 0x90, 0xE3 });
+	appendParameter(script, 's', 0xE7B32A, { 0x01, 0x58, 0x1B });
+	appendParameter(script, 'u', 0x373B97, { 0x01, 0x40, 0x1F });
+	if (!finishDirectCommand(commandOffset, 0x2C))
+	{
+		g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+		return;
+	}
+
+	// 0x8CA46C -> FUN_140E8D450 -> FUN_140E8AF80. This is the native enable/arm
+	// path: it sets navigation-entry bit 0 and seeds the entry from actor +0x47F0.
+	// 0x91A758 calls FUN_140E8AEF0 instead, which clears that bit; invoking it here
+	// cancels activation before the navigation manager can select a route.
+	commandOffset = beginDirectCommand(0x8CA46C);
+	commandOffsets.push_back(commandOffset);
+	appendParameter(script, 'e', 0x88A21F, actorIdOperand);
+	if (!finishDirectCommand(commandOffset, 0x13))
+	{
+		g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+		return;
+	}
+
+#if 0 // Legacy direct-command reconstruction retained temporarily for RE comparison.
+	if (programId == static_cast<uint32_t>(NpcProgramId::SouthAmericaPMC))
+	{
+		auto appendStrcode = [](std::vector<uint8_t>& output, uint32_t value)
+			{
+				output.push_back(0x06);
+				output.push_back(static_cast<uint8_t>(value));
+				output.push_back(static_cast<uint8_t>(value >> 8));
+				output.push_back(static_cast<uint8_t>(value >> 16));
+			};
+		auto appendParameter = [](std::vector<uint8_t>& output, char letter, uint32_t hash,
+			std::initializer_list<uint8_t> values)
+			{
+				const size_t parameterSize = 4 + values.size();
+				if (parameterSize < 0x0D)
+					output.push_back(static_cast<uint8_t>(0x50 | parameterSize));
+				else
+				{
+					output.push_back(0x5D);
+					output.push_back(static_cast<uint8_t>(parameterSize));
+				}
+				output.push_back(static_cast<uint8_t>(letter));
+				output.push_back(static_cast<uint8_t>(hash));
+				output.push_back(static_cast<uint8_t>(hash >> 8));
+				output.push_back(static_cast<uint8_t>(hash >> 16));
+				output.insert(output.end(), values.begin(), values.end());
+			};
+		auto appendDynamicParameter = [](std::vector<uint8_t>& output, char letter, uint32_t hash,
+			const std::vector<uint8_t>& values)
+			{
+				const size_t parameterSize = 4 + values.size();
+				if (parameterSize < 0x0D)
+					output.push_back(static_cast<uint8_t>(0x50 | parameterSize));
+				else
+				{
+					output.push_back(0x5D);
+					output.push_back(static_cast<uint8_t>(parameterSize));
+				}
+				output.push_back(static_cast<uint8_t>(letter));
+				output.push_back(static_cast<uint8_t>(hash));
+				output.push_back(static_cast<uint8_t>(hash >> 8));
+				output.push_back(static_cast<uint8_t>(hash >> 16));
+				output.insert(output.end(), values.begin(), values.end());
+			};
+		auto beginDirectCommand = [&script, &appendStrcode](uint32_t commandId)
+			{
+				const size_t sizeIndex = script.size() + 1;
+				script.insert(script.end(), { 0x6D, 0x00, 0xC9, 0x2B, 0x08, 0x04 });
+				appendStrcode(script, commandId);
+				return sizeIndex;
+			};
+		auto endDirectCommand = [&script](size_t sizeIndex, size_t expectedSize)
+			{
+				script.push_back(0x00);
+				const size_t payloadSize = script.size() - (sizeIndex + 1);
+				if (payloadSize != expectedSize || payloadSize > 0xFF)
+					return false;
+				script[sizeIndex] = static_cast<uint8_t>(payloadSize);
+				return true;
+			};
+		auto strcodeBytes = [&appendStrcode](uint32_t value)
+			{
+				std::vector<uint8_t> bytes;
+				appendStrcode(bytes, value);
+				return bytes;
+			};
+
+		// 0x6D uses the following byte as the command payload length.
+		script = { 0x6D, 0x00, 0xC9, 0x2B, 0x08, 0x08 };
+		commandOffsets.push_back(0);
+		appendStrcode(script, programId);
+		appendStrcode(script, instanceId);
+
+		appendParameter(script, 'e', 0x01A385, { 0x19, 0x00, 0x02, 0xC0 });
+		appendParameter(script, 'h', 0x35A092, { 0x19, 0x00, 0x02, 0xC4 });
+		appendParameter(script, 'h', 0x4AA5A3, { 0x19, 0x00, 0x02, 0xC8 });
+		appendParameter(script, 'n', 0x38CAC5, { 0x19, 0x00, 0x02, 0xCC });
+		appendParameter(script, 'e', 0x01A385, { 0x19, 0x00, 0x02, 0xD0 });
+		appendParameter(script, 'h', 0x35A092, { 0x19, 0x00, 0x02, 0xD4 });
+		appendParameter(script, 'l', 0x37B125, { 0x19, 0x00, 0x03, 0x0C, 0x19, 0x00, 0x03, 0x10 });
+		appendParameter(script, 's', 0x67A117, { 0x19, 0x00, 0x03, 0x14 });
+		appendParameter(script, 'i', 0x365D0D,
+			{ 0x08, 0xAC, 0x01, 0x02, 0x64, 0x08, 0xAD, 0x01, 0x02, 0x64,
+			  0x08, 0xAE, 0x01, 0x02, 0x64, 0x08, 0xAF, 0x01, 0x02, 0x64 });
+		appendParameter(script, 'n', 0x613FEB, { 0x09, 0x40, 0x9C, 0x00, 0x00 });
+		appendParameter(script, 'n', 0x292D5E, { 0x01, 0x70, 0x17 });
+		appendParameter(script, 'v', 0x9930CC, { 0xC2 });
+		appendParameter(script, 'w', 0x824F42, { 0x09, 0x30, 0x91, 0x00, 0x00 });
+		appendParameter(script, 'e', 0x8A6196, { 0xC4 });
+		appendParameter(script, 'e', 0x2F36B5, { 0xC1 });
+		appendParameter(script, 'm', 0x3E2C91, { 0xC1 });
+		appendParameter(script, 'e', 0x838B49, { 0xC2 });
+		appendParameter(script, 'r', 0x5962EC, { 0x06, 0x11, 0xC9, 0xA5, 0x11, 0x10, 0x00, 0xDE });
+		appendParameter(script, 'h', 0x2DEE13, { 0x19, 0x00, 0x03, 0x3F });
+		appendParameter(script, 'n', 0xED26DF, { 0x19, 0x00, 0x03, 0x44 });
+		appendParameter(script, 'g', 0xAC12AA, { 0x06, 0x34, 0x90, 0xE3, 0x01, 0x58, 0x1B });
+		appendParameter(script, 'p', 0x39D643, { 0xC4, 0x08, 0x9E, 0x02 });
+
+		script.push_back(0x00); // End of command parameters.
+		const size_t commandPayloadSize = script.size() - 2;
+		// The reconstructed native command must remain exactly 0xE1 bytes.
+		if (commandPayloadSize != 0xE1)
+		{
+			g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+			return;
+		}
+		script[1] = static_cast<uint8_t>(commandPayloadSize);
+
+		// proc661 continues with these commands after actor construction. They bind
+		// the actor to the stage systems, configure its behavior, and activate it.
+		size_t commandSizeIndex = beginDirectCommand(0x5D8043);
+		commandOffsets.push_back(commandSizeIndex - 1);
+		appendDynamicParameter(script, 'n', 0x389205, strcodeBytes(instanceId));
+		appendParameter(script, 'p', 0x5459FB, { 0x0D, 0xDD, 0x57, 0x8A, 0x01 });
+		if (!endDirectCommand(commandSizeIndex, 0x1C))
+		{
+			g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+			return;
+		}
+
+		commandSizeIndex = beginDirectCommand(0x0FAB73);
+		commandOffsets.push_back(commandSizeIndex - 1);
+		appendDynamicParameter(script, 'e', 0x88A21F, strcodeBytes(instanceId));
+		appendParameter(script, 't', 0x55F950, { 0x06, 0x34, 0x90, 0xE3 });
+		appendParameter(script, 's', 0xE7B32A, { 0x01, 0x58, 0x1B });
+		appendParameter(script, 'u', 0x373B97, { 0x01, 0x40, 0x1F });
+		if (!endDirectCommand(commandSizeIndex, 0x2B))
+		{
+			g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+			return;
+		}
+
+		for (int activation = 0; activation < 2; ++activation)
+		{
+			commandSizeIndex = beginDirectCommand(0x91A758);
+			commandOffsets.push_back(commandSizeIndex - 1);
+			appendDynamicParameter(script, 'e', 0x88A21F, strcodeBytes(instanceId));
+			if (!endDirectCommand(commandSizeIndex, 0x12))
+			{
+				g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+				return;
+			}
+		}
+
+		script.push_back(0x00); // End of standalone script.
+	}
+	else
+	{
+		g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+		return;
+	}
+#endif
+	// FUN_140B4BB90 (PMC vtable +0x368) obtains its activation payload through
+	// FUN_140BBB9D0(recordType, stageId, actorIdentity). Return a private payload
+	// only for this generated identity instead of rewriting a real Cove Valley
+	// record and synchronously waking that record's dormant owner.
+	const uintptr_t stageRoot = *reinterpret_cast<uintptr_t*>(playerStateSlot);
+	const uintptr_t templateRecord = stageRoot ? stageRoot + 0xBA4 : 0;
+	if (!stageRoot || !IsReadableCommittedAddress(templateRecord + 0x37) ||
+		*reinterpret_cast<const uint32_t*>(templateRecord) != 0x0016B90D)
+	{
+		g_NpcSpawnStatus.store(NpcSpawnStatus::UnsupportedSpawnProfile, std::memory_order_release);
+		return;
+	}
+	std::memcpy(g_NpcSyntheticStagePayload,
+		reinterpret_cast<const void*>(templateRecord + 0x14), sizeof(g_NpcSyntheticStagePayload));
+	*reinterpret_cast<float*>(g_NpcSyntheticStagePayload + 0x04) = spawnX;
+	*reinterpret_cast<float*>(g_NpcSyntheticStagePayload + 0x08) = spawnY;
+	*reinterpret_cast<float*>(g_NpcSyntheticStagePayload + 0x0C) = spawnZ;
+	// Activation state 5 is the stage "spawn dead" path: FUN_140B4BB90 calls
+	// FUN_140B851C0 (current HP = 0) and the PMC +0x258 corpse constructor.
+	// State 3 uses the common live transform/activation path without either death
+	// operation or state 6's additional 0x20000000 stage-entry presentation bit.
+	g_NpcSyntheticStagePayload[0x18] = 3;
+	g_NpcSyntheticStagePayload[0x19] = 2;
+	g_NpcSyntheticStagePayload[0x1A] = 1;
+	g_NpcSyntheticStageIdentity.store(actorIdentity, std::memory_order_relaxed);
+	g_NpcSyntheticStageRecordActive.store(true, std::memory_order_release);
+
+	g_CapturedNpcActor.store(0, std::memory_order_relaxed);
+	g_NpcSpawnThreadId.store(GetCurrentThreadId(), std::memory_order_relaxed);
+	g_CaptureNpcAllocation.store(true, std::memory_order_release);
+
+	auto runGclScript = reinterpret_cast<RunGclScript>(runGclScriptAddress);
+	// The standalone entry point executes one top-level command per invocation;
+	// a command's trailing zero terminates that invocation.
+	for (size_t commandIndex = 0; commandIndex < commandOffsets.size(); ++commandIndex)
+	{
+		runGclScript(script.data() + commandOffsets[commandIndex], nullptr, 0);
+	}
+
+	g_NpcSyntheticStageRecordActive.store(false, std::memory_order_release);
+	g_CaptureNpcAllocation.store(false, std::memory_order_release);
+	g_NpcSpawnThreadId.store(0, std::memory_order_relaxed);
+
+	const uintptr_t actor = g_CapturedNpcActor.load(std::memory_order_acquire);
+	if (!actor)
+	{
+		g_NpcSpawnStatus.store(NpcSpawnStatus::ActorCaptureFailed, std::memory_order_release);
+		return;
+	}
+
+	uintptr_t& navigationContext = *reinterpret_cast<uintptr_t*>(actor + 0x4578);
+	uintptr_t& controller = *reinterpret_cast<uintptr_t*>(actor + 0x4580);
+	if (!ControllerContainsActor(controller, actor))
+	{
+		const PmcSharedContext sharedContext = FindLoadedPmcSharedContext(actor);
+		if (sharedContext.controller != 0)
+		{
+			// FUN_140B1E240 registers the actor with the active controller. The broader
+			// FUN_140B526C0 world wrapper cannot be replayed here: it expects an entity
+			// handle established earlier in native construction and virtual-calls it.
+			using RegisterActorWithController = void(__fastcall*)(void* controller, void* actor);
+			auto registerActor = reinterpret_cast<RegisterActorWithController>(registerActorAddress);
+			registerActor(reinterpret_cast<void*>(sharedContext.controller), reinterpret_cast<void*>(actor));
+		}
+	}
+
+	if (navigationContext == 0 || controller == 0 || !ControllerContainsActor(controller, actor))
+	{
+		using DestroyActor = void(__fastcall*)(void* actor, int releaseMemory);
+		const uintptr_t vtable = *reinterpret_cast<uintptr_t*>(actor);
+		if (vtable)
+		{
+			auto destroyActor = *reinterpret_cast<DestroyActor*>(vtable);
+			if (destroyActor)
+				destroyActor(reinterpret_cast<void*>(actor), 1);
+		}
+		g_NpcSpawnStatus.store(NpcSpawnStatus::ActorInitializationFailed, std::memory_order_release);
+		return;
+	}
+
+	float* actorPosition = reinterpret_cast<float*>(actor + 0x210);
+	actorPosition[0] = spawnX;
+	actorPosition[1] = spawnY;
+	actorPosition[2] = spawnZ;
+
+	// Restore all three vital systems through the game's native routine. Besides
+	// copying each maximum to its current value, FUN_140B84040 synchronizes the
+	// linked combat state/callbacks that raw field writes miss. AI wake-up is kept
+	// separate while its first-contact transition is traced dynamically.
+	const uintptr_t combatContext = *reinterpret_cast<const uintptr_t*>(actor + 0x42B0);
+	if (!combatContext || !IsReadableCommittedAddress(combatContext + 0x358))
+	{
+		g_NpcSpawnStatus.store(NpcSpawnStatus::ActorInitializationFailed, std::memory_order_release);
+		return;
+	}
+	using RestoreActorVitals = void(__fastcall*)(void* combatContext);
+	auto restoreActorVitals = reinterpret_cast<RestoreActorVitals>(restoreActorVitalsAddress);
+	restoreActorVitals(reinterpret_cast<void*>(combatContext));
+
+	// Do not replay the stage actor-presentation/behavior phases here. Dynamic
+	// testing proved that FUN_140B4A7F0/FUN_140B4AE40 require transient stage
+	// construction state that no longer exists after proc661 returns; calling
+	// them from this post-spawn path can dereference stale action data and crash.
+	// Perception activation is handled separately after its event-registration
+	// path has been recovered and validated.
+	g_NpcSpawnStatus.store(NpcSpawnStatus::Success, std::memory_order_release);
 }
 
 enum WeaponID : int
@@ -1013,7 +1810,53 @@ typedef int(__fastcall* _Queue_Acquisition_Notification)(int acquisition_type, i
 _Mark_Weapon_Discovered Mark_Weapon_Discovered;
 _Queue_Acquisition_Notification Queue_Acquisition_Notification;
 
-constexpr uintptr_t InventoryStatePointerOffset = 0x1C28B28;
+using _Queue_Pickup_Message = void(__fastcall*)(const PickupNotice* notice);
+using _Play_Pickup_Sound = void(__fastcall*)(const float* position, int soundId, float volume, int variation);
+_Queue_Pickup_Message Queue_Pickup_Message{};
+_Play_Pickup_Sound Play_Pickup_Sound{};
+
+void QueuePickupNotice(uint32_t category, uint32_t id, uint32_t quantity)
+{
+	PickupNotice notice{};
+	notice.category = category;
+	notice.id = id;
+	notice.quantity = quantity;
+
+	std::lock_guard<std::mutex> lock(pickupNoticeMutex);
+	pendingPickupNotices.push_back(notice);
+	pickupNoticePending.store(true, std::memory_order_release);
+}
+
+void ProcessPickupNotices()
+{
+	if (!pickupNoticePending.exchange(false, std::memory_order_acq_rel))
+		return;
+
+	std::vector<PickupNotice> notices;
+	{
+		std::lock_guard<std::mutex> lock(pickupNoticeMutex);
+		notices.swap(pendingPickupNotices);
+	}
+
+	if (!Queue_Pickup_Message || !Play_Pickup_Sound || !pCoords)
+		return;
+
+	const float position[4] = {
+		*reinterpret_cast<const float*>(pCoords),
+		*reinterpret_cast<const float*>(pCoords + 4),
+		*reinterpret_cast<const float*>(pCoords + 8),
+		1.0f
+	};
+	if (!std::isfinite(position[0]) || !std::isfinite(position[1]) || !std::isfinite(position[2]))
+		return;
+
+	for (const PickupNotice& notice : notices)
+	{
+		Queue_Pickup_Message(&notice);
+		Play_Pickup_Sound(position, 99, 1.0f, 0);
+	}
+}
+
 constexpr uintptr_t ItemDiscoveredBitsOffset = 0xB00;
 
 bool Is_Weapon_In_Inventory(int weaponID)
@@ -1021,7 +1864,7 @@ bool Is_Weapon_In_Inventory(int weaponID)
 	if (weaponID < 0 || weaponID > 0x5E)
 		return false;
 
-	uintptr_t baseArray = moduleBase + 0x1D82560;
+	uintptr_t baseArray = weaponArrayBase;
 	uintptr_t weaponStruct = baseArray + (static_cast<uintptr_t>(weaponID) * 0x50);
 	const uint16_t state = *reinterpret_cast<uint16_t*>(weaponStruct + 0x2A);
 	return state != WeaponState::Unacquire_Weapon && state != 0xFFFF;
@@ -1032,7 +1875,7 @@ void Mark_Item_Discovered(int itemID)
 	if (itemID < 0 || itemID > 0x60)
 		return;
 
-	uintptr_t inventoryState = *reinterpret_cast<uintptr_t*>(moduleBase + InventoryStatePointerOffset);
+	uintptr_t inventoryState = *reinterpret_cast<uintptr_t*>(playerStateSlot);
 	if (inventoryState == 0)
 		return;
 
@@ -1044,7 +1887,7 @@ void Force_Weapon_State(int weaponID, uint16_t newState)
 {
 	if (weaponID < 0 || weaponID > 0x5E) return;
 
-	uintptr_t baseArray = moduleBase + 0x1D82560;
+	uintptr_t baseArray = weaponArrayBase;
 	uintptr_t weaponStruct = baseArray + (static_cast<uintptr_t>(weaponID) * 0x50);
 
 	*reinterpret_cast<uint16_t*>(weaponStruct + 0x2A) = newState;
@@ -1106,11 +1949,21 @@ bool Is_Bullet_Category(size_t categoryIdx)
 	return (categoryIdx < g_AllCategories.size()) && (g_AllCategories[categoryIdx].categoryName == std::string("Bullets"));
 }
 
+bool Is_One_Time_Item_Category(size_t categoryIdx)
+{
+	if (categoryIdx >= g_AllCategories.size())
+		return false;
+
+	const auto& name = g_AllCategories[categoryIdx].categoryName;
+	return name == "FaceCamos" || name == "Disguises" || name == "iPod Songs" ||
+		name == "Dolls" || name == "Command Vests" || name == "Special Equipment";
+}
+
 void Set_Bullet_Quantity(int ammoID, uint16_t newQuantity)
 {
 	if (ammoID < 0 || ammoID > 0x43) return;
 
-	uintptr_t baseArray = moduleBase + 0x1D81F00;
+	uintptr_t baseArray = ammoArrayBase;
 	uintptr_t ammoAddress = baseArray + (static_cast<uintptr_t>(ammoID) * 0x18);
 
 	*reinterpret_cast<uint16_t*>(ammoAddress + 0x10) = newQuantity;
@@ -1154,7 +2007,7 @@ uint16_t Get_Item_Quantity(int itemID)
 	if (itemID < 0 || itemID > 0x62)
 		return 0;
 
-	uintptr_t baseArray = moduleBase + 0x1D84310;
+	uintptr_t baseArray = itemArrayBase;
 	uintptr_t itemAddress = baseArray + (static_cast<uintptr_t>(itemID) * 0x48);
 	return *reinterpret_cast<uint16_t*>(itemAddress + 0x14);
 }
@@ -1169,7 +2022,7 @@ void Set_Item_Quantity(int itemID, uint16_t newQuantity)
 {
 	if (itemID < 0 || itemID > 0x62) return;
 
-	uintptr_t baseArray = moduleBase + 0x1D84310;
+	uintptr_t baseArray = itemArrayBase;
 	uintptr_t itemAddress = baseArray + (static_cast<uintptr_t>(itemID) * 0x48);
 
 	uint16_t maxQty = *reinterpret_cast<uint16_t*>(itemAddress + 0x16);
@@ -1323,109 +2176,284 @@ void Give_All_Attachments()
 	}
 }
 
+using TargetFpsFunction = int(__fastcall*)();
+TargetFpsFunction originalTargetFps{};
+using DemoUpdateFunction = void(__fastcall*)(uint8_t*);
+DemoUpdateFunction originalDemoUpdate{};
+const volatile int32_t* nativeSceneTick{};
+using SceneMessagePollFunction = int32_t(__fastcall*)(uint32_t, uint8_t**);
+SceneMessagePollFunction originalSceneMessagePoll{};
+
+struct SceneMessageBuffer
+{
+	uint8_t* scene{};
+	uint32_t key{};
+	size_t count{};
+	std::array<int32_t, 16> codes{};
+	std::array<int32_t, 16> payloads{};
+	std::array<uint8_t, 16 * 0x18> records{};
+};
+
+thread_local SceneMessageBuffer pendingSceneMessages;
+thread_local uint8_t* pollingScene{};
+thread_local bool deferSceneMessages{};
+
+int32_t __fastcall HookSceneMessagePoll(uint32_t key, uint8_t** messages)
+{
+	int32_t count = originalSceneMessagePoll(key, messages);
+	if (!pollingScene || !messages || key != *reinterpret_cast<const uint32_t*>(pollingScene + 0x44530))
+		return count;
+	auto& pending = pendingSceneMessages;
+	if (pending.count && (pending.scene != pollingScene || pending.key != key))
+		pending.count = 0;
+	if (deferSceneMessages)
+	{
+		if (count > 0 && *messages)
+		{
+			pending.scene = pollingScene;
+			pending.key = key;
+			for (int32_t i = 0; i < count && pending.count < pending.codes.size(); ++i)
+			{
+				int32_t* payload{};
+				std::memcpy(&payload, *messages + static_cast<size_t>(i) * 0x18 + 8, sizeof(payload));
+				if (payload)
+					pending.codes[pending.count++] = *payload;
+			}
+		}
+		*messages = nullptr;
+		return 0;
+	}
+	if (!pending.count)
+		return count;
+	const size_t nativeCount = count > 0 ? static_cast<size_t>(count) : 0;
+	if ((nativeCount && !*messages) || nativeCount + pending.count > pending.codes.size())
+		return count;
+	if (nativeCount)
+		std::memcpy(pending.records.data(), *messages, nativeCount * 0x18);
+	for (size_t i = 0; i < pending.count; ++i)
+	{
+		const size_t index = nativeCount + i;
+		pending.payloads[index] = pending.codes[i];
+		int32_t* payload = &pending.payloads[index];
+		std::memcpy(pending.records.data() + index * 0x18 + 8, &payload, sizeof(payload));
+	}
+	count = static_cast<int32_t>(nativeCount + pending.count);
+	*messages = pending.records.data();
+	pending.count = 0;
+	return count;
+}
+
+void __fastcall HookDemoUpdate(uint8_t* demo)
+{
+	const int target = fpsTargetOverride.load(std::memory_order_relaxed);
+	if (!demo || (target != 0 && target <= 60) || target < 0 || !nativeSceneTick)
+	{
+		originalDemoUpdate(demo);
+		return;
+	}
+	const bool reset = *reinterpret_cast<const int32_t*>(demo + 0x44590) != 0;
+	if (reset)
+		pendingSceneMessages.count = 0;
+	const bool update = reset || *nativeSceneTick != 0;
+	const bool pauseMaintenance = !update && *reinterpret_cast<const int32_t*>(demo + 0x445A0) != 0;
+	const uint32_t key = *reinterpret_cast<const uint32_t*>(demo + 0x44530);
+	if (!update && !pauseMaintenance)
+	{
+		if (key && originalSceneMessagePoll)
+		{
+			uint8_t* unused{};
+			pollingScene = demo;
+			deferSceneMessages = true;
+			HookSceneMessagePoll(key, &unused);
+			deferSceneMessages = false;
+			pollingScene = nullptr;
+		}
+		return;
+	}
+	int32_t* countdown = reinterpret_cast<int32_t*>(demo + 0x445D4);
+	const int32_t savedCountdown = pauseMaintenance ? *countdown : 0;
+	if (pauseMaintenance)
+		*countdown = 0;
+	pollingScene = demo;
+	deferSceneMessages = pauseMaintenance;
+	originalDemoUpdate(demo);
+	deferSceneMessages = false;
+	pollingScene = nullptr;
+	if (pauseMaintenance)
+		*countdown = savedCountdown;
+}
+
+int __fastcall HookTargetFps()
+{
+	const int target = fpsTargetOverride.load(std::memory_order_relaxed);
+	return target < 0 ? originalTargetFps() : (target == 0 ? 1000 : target);
+}
+
+void UpdateCustomFpsLimit()
+{
+	static LARGE_INTEGER frequency{};
+	if (frequency.QuadPart == 0 && !QueryPerformanceFrequency(&frequency))
+		return;
+
+	LARGE_INTEGER now{};
+	QueryPerformanceCounter(&now);
+
+	if (customFpsEnabled && committedFpsLimit > 0)
+	{
+		const LONGLONG frameTicks = frequency.QuadPart / committedFpsLimit;
+		if (lastFpsPacedCounter != 0 && frameTicks > 0)
+		{
+			const LONGLONG deadline = lastFpsPacedCounter + frameTicks;
+			while (now.QuadPart < deadline)
+			{
+				if (deadline - now.QuadPart > frequency.QuadPart / 500)
+					Sleep(1);
+				else
+					SwitchToThread();
+				QueryPerformanceCounter(&now);
+			}
+		}
+		lastFpsPacedCounter = now.QuadPart;
+	}
+	else
+	{
+		lastFpsPacedCounter = 0;
+	}
+
+	if (fpsSampleStartCounter == 0)
+	{
+		fpsSampleStartCounter = now.QuadPart;
+		fpsSampleFrameCount = 0;
+	}
+	else if (now.QuadPart > fpsSampleStartCounter)
+	{
+		++fpsSampleFrameCount;
+		const double elapsedSeconds = static_cast<double>(now.QuadPart - fpsSampleStartCounter) /
+			static_cast<double>(frequency.QuadPart);
+		if (elapsedSeconds >= 0.5)
+		{
+			measuredGameFps = static_cast<float>(fpsSampleFrameCount / elapsedSeconds);
+			fpsSampleStartCounter = now.QuadPart;
+			fpsSampleFrameCount = 0;
+		}
+	}
+}
+
 // Hook into rendering process of DirectX | Retrieve function pointer to 'present' function which is used for DirectX apps
 typedef long(__stdcall* present)(IDXGISwapChain*, UINT, UINT);
 present p_present;
 present p_present_target;
 bool get_present_pointer()
 {
-	       // ============= Setup (cheat hooks/injection) ============= //
+	// Resolve each site uniquely before touching the game's code.
+	constexpr auto noReloadSig = "66 89 4B 30 45 85 D2 0F 8E ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 45 33 C9";
+	constexpr auto ammoSig = "66 41 89 80 A0 00 00 00 40 84 73 2C 0F 84 ?? ?? ?? ??";
+	constexpr auto camoEnemySig = "8B 05 ?? ?? ?? ?? BA 01 00 00 00 FF C0 4C 63 C0";
+	constexpr auto camoHudSig = "44 8B CA 85 D2 74 ?? 48 83 C1 F8 90 41 8B D1 45 8B C1 48 C1 EA 05 41 83 E0 1F 41 8B 14 92 44 0F A3 C2 72 ??";
+	constexpr auto overdriveSig = "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ??";
+	const uintptr_t noReloadSite = FindAob(noReloadSig);
+	const uintptr_t ammoSite = FindAob(ammoSig);
+	const uintptr_t camoEnemySite = FindAob(camoEnemySig);
+	const uintptr_t overdriveSite = FindAob(overdriveSig);
+	const uintptr_t healthSite = FindAob("66 41 89 89 ?? ?? ?? ?? F6 87 04 02 00 00 04 75 ?? 48 8B 07");
+	const uintptr_t beautySite = FindAob("89 85 1C 03 00 00 01 9F ?? ?? ?? ?? 8B 95 1C 03 00 00");
+	const uintptr_t targetFpsSite = FindAob("40 55 48 8B EC 48 83 EC 50 8B 05 ?? ?? ?? ?? 83 F8 FF 0F 85 ?? ?? ?? ?? E8 ?? ?? ?? ?? 3D 80 00 00 00");
+	const uintptr_t demoUpdateSite = FindAob("48 89 5C 24 20 55 56 57 41 54 41 57 48 83 EC 40 48 8B 1D ?? ?? ?? ?? 48 8D A9 90 00 00 00 33 F6");
+	const uintptr_t sceneMessagePollSite = FindAob("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 4C 8B E2 8B F1 E8 ?? ?? ?? ?? 85 C0");
+	if (!noReloadSite || !ammoSite || !camoEnemySite || !overdriveSite || !healthSite || !beautySite || !targetFpsSite || !demoUpdateSite || !sceneMessagePollSite)
+		return false;
+	if (std::memcmp(reinterpret_cast<const void*>(demoUpdateSite + 0x20), "\x4C\x8D\x3D", 3) != 0)
+		return false;
+	nativeSceneTick = reinterpret_cast<const volatile int32_t*>(
+		ReassembleRelativeTarget(demoUpdateSite + 0x20, 3, 7) + 0x10);
+	if (MH_CreateHook(reinterpret_cast<void*>(targetFpsSite), &HookTargetFps,
+		reinterpret_cast<void**>(&originalTargetFps)) != MH_OK)
+		return false;
+	if (MH_CreateHook(reinterpret_cast<void*>(demoUpdateSite), &HookDemoUpdate,
+		reinterpret_cast<void**>(&originalDemoUpdate)) != MH_OK)
+		return false;
+	if (MH_CreateHook(reinterpret_cast<void*>(sceneMessagePollSite), &HookSceneMessagePoll,
+		reinterpret_cast<void**>(&originalSceneMessagePoll)) != MH_OK)
+		return false;
+	int32_t displacement{};
+	std::memcpy(&displacement, reinterpret_cast<const void*>(healthSite + 4), sizeof(displacement));
+	playerHealthOffset = displacement;
+	std::memcpy(&displacement, reinterpret_cast<const void*>(beautySite + 8), sizeof(displacement));
+	beautyStressOffset = displacement;
+	conditionaljumpA = ReassembleRelativeTarget(noReloadSite + 7, 2, 6);
+	noReloadData = ReassembleRelativeTarget(noReloadSite + 13, 3, 7);
+	conditionaljumpAmmo = ReassembleRelativeTarget(ammoSite + 12, 2, 6);
+	stealthCamoDefaultBits = ReassembleRelativeTarget(camoEnemySite, 2, 6);
+	callback1 = ReassembleRelativeTarget(overdriveSite + 9, 1, 5);
 
-	// Invulnerable hook
-	uintptr_t module_address0 = moduleBase + 0x96BCE0;
-	JumpBack0 = module_address0 + 18; // Address + length
-	Far_Hook((void*)module_address0, (void*)Invulnerable, 18);
+	struct HookSpec { const char* name; const char* signature; size_t offset; size_t length; void* detour; uintptr_t* jumpBack; };
+	const HookSpec hooks[] = {
+		{ "Invulnerable", "48 8B C4 55 53 56 57 48 8D 68 A1 48 81 EC D8 00 00 00", 0, 18, (void*)Invulnerable, &JumpBack0 },
+		{ "Infinite Health", "66 41 89 89 ?? ?? ?? ?? F6 87 04 02 00 00 04 75 ?? 48 8B 07", 0, 15, (void*)InfiniteHealth, &JumpBack1 },
+		{ "Enemy State", "8B 87 24 03 00 00 F7 D8 48 63 C8 48 C1 F9 3F 48 83 C1 01 74 ?? 83 4F 68 10", 0, 15, (void*)EnemyState, &JumpBack14 },
+		{ "No Reload", noReloadSig, 0, 20, (void*)NoReload, &JumpBack3 },
+		{ "Infinite Ammo Firearms", ammoSig, 0, 18, (void*)InfiniteAmmoF, &JumpBack4 },
+		{ "Infinite Ammo Throwables", "48 85 C9 66 41 0F 45 80 A0 00 00 00 66 41 89 80 A0 00 00 00", 3, 17, (void*)InfiniteAmmoT, &JumpBack16 },
+		{ "Infinite Suppressors", "66 FF 48 30 48 8D 14 49 66 FF 8C D7 A0 00 00 00", 0, 16, (void*)InfiniteSuppressors, &JumpBack8 },
+		{ "Stealth Camo Enemy", camoEnemySig, 0, 6, (void*)StealthCamo, &JumpBack5 },
+		{ "Stealth Camo HUD", camoHudSig, 0, 5, (void*)StealthCamoHud, &JumpBack19 },
+		{ "Stealth Overdrive", overdriveSig, 0, 14, (void*)StealthOverdrive, &JumpBack17 },
+		{ "Stealth Ghost", "40 55 56 57 41 56 48 83 EC 68 45 33 F6", 0, 16, (void*)StealthGhost, &JumpBack18 },
+		{ "No Alerts", "48 89 4C 24 08 53 48 81 EC 90 00 00 00", 0, 16, (void*)NoAlerts, &JumpBack2 },
+		{ "View Angles", "4C 8D 46 40 48 8B D6 49 8B C8 E8 ?? ?? ?? ?? 4C 8D 8E 00 01 00 00", 0, 7, (void*)ViewAngles, &JumpBack6 },
+		{ "Player Coordinates", "F3 0F 11 53 18 48 8B 93 98 01 00 00 48 85 D2", 0, 15, (void*)PlayerCoords, &JumpBack7 },
+		{ "Octopus Raven Psyche", "48 C1 F9 3F 23 C8 03 CA 41 89 88 1C 03 00 00", 0, 15, (void*)oht_OctRav, &JumpBack9 },
+		{ "Wolf Psyche", "23 C1 48 8B CF 89 83 1C 03 00 00 8D 42 01 89 83 28 04 00 00 E8 ?? ?? ?? ?? 84 C0", 0, 14, (void*)oht_CWolf, &JumpBack10 },
+		{ "Vamp Psyche", "48 C1 F9 3F 23 C8 89 8B 24 03 00 00 8B D1", 0, 14, (void*)oht_Vamp, &JumpBack11 },
+		{ "Gekko Tranq", "66 89 97 40 03 00 00 0F B7 87 42 03 00 00", 0, 14, (void*)oht_Gekkos, &JumpBack12 },
+		{ "Beauty Psyche", "89 85 1C 03 00 00 01 9F ?? ?? ?? ?? 8B 95 1C 03 00 00", 0, 18, (void*)oht_Beautys, &JumpBack13 },
+		{ "Enemy Psyche", "8B 83 24 03 00 00 F7 D8 48 63 C8 48 C1 F9 3F 48 83 C1 01 0F 85 ?? ?? ?? ?? 8B 83 1C 03 00 00 F7 D8 48 63 C8 48 C1 F9 3F 48 83 C1 01 0F 85 ?? ?? ?? ?? 0F BF 93 C0 00 00 00 41 BE 10 27 00 00", 0, 15, (void*)oht_Enemy, &JumpBack15 }
+	};
+	for (const auto& hook : hooks)
+	{
+		if (!InstallAobHook(hook.signature, hook.offset, hook.length, hook.detour, *hook.jumpBack))
+		{
+			std::string error = std::string("MGS4 hook failed: ") + hook.name;
+			OutputDebugStringA(error.c_str());
+			return false;
+		}
+	}
 
-	// Infinite Health hook
-	uintptr_t module_address1 = moduleBase + 0x96C563;
-	JumpBack1 = module_address1 + 15;
-	Far_Hook((void*)module_address1, (void*)InfiniteHealth, 15);
-	
-	// Enemy State hook
-	uintptr_t module_address14 = moduleBase + 0xB8824E;
-	JumpBack14 = module_address14 + 15;
-	Far_Hook((void*)module_address14, (void*)EnemyState, 15);
+	if (!CaptureCodePatch("32 C0 48 83 C4 20 5B C3 E8 ?? ?? ?? ?? 84 C0 74 ?? B0 01", 8, 5, footstepPatch) ||
+		!CaptureCodePatch("0F B7 48 14 66 85 C9 7F 03 33 C0 C3 66 2B CA 66 89 48 14", 15, 4, infiniteItemsPatch))
+		return false;
 
-	// No Reload hook
-	uintptr_t module_address3 = moduleBase + 0x6E25D;
-	JumpBack3 = module_address3 + 20;
-	Far_Hook((void*)module_address3, (void*)NoReload, 20);
-	
-	// Infinite Ammo (Firearms) hook
-	uintptr_t module_address4 = moduleBase + 0x6E2C7;
-	JumpBack4 = module_address4 + 18;
-	Far_Hook((void*)module_address4, (void*)InfiniteAmmoF, 18);
-	// Infinite Ammo (Throwables) hook
-	uintptr_t module_address16 = moduleBase + 0x6E3B6;
-	JumpBack16 = module_address16 + 17;
-	Far_Hook((void*)module_address16, (void*)InfiniteAmmoT, 17);
-
-	// Infinite Suppressors hook
-	uintptr_t module_address8 = moduleBase + 0x6E2EA;
-	JumpBack8 = module_address8 + 16;
-	Far_Hook((void*)module_address8, (void*)InfiniteSuppressors, 16);
-
-	// Stealth Camo hook
-	uintptr_t module_address5 = moduleBase + 0x8DAB0D;
-	JumpBack5 = module_address5 + 14;
-	Far_Hook((void*)module_address5, (void*)StealthCamo, 14);
-	// Stealth (Overdrive) hook
-	uintptr_t module_address17 = moduleBase + 0xB3D360;
-	JumpBack17 = module_address17 + 14;
-	Far_Hook((void*)module_address17, (void*)StealthOverdrive, 14);
-	// Stealth (Ghost) hook
-	uintptr_t module_address18 = moduleBase + 0xB46440;
-	JumpBack18 = module_address18 + 16;
-	Far_Hook((void*)module_address18, (void*)StealthGhost, 16);
-	// No Alerts hook
-	uintptr_t module_address2 = moduleBase + 0xB5F120;
-	JumpBack2 = module_address2 + 16;
-	Far_Hook((void*)module_address2, (void*)NoAlerts, 16);
-
-	// Get View Angles hook
-	uintptr_t module_address6 = moduleBase + 0xBABCA;
-	JumpBack6 = module_address6 + 18;
-	Far_Hook((void*)module_address6, (void*)ViewAngles, 18);
-
-	// Get Player Coordinates hook
-	uintptr_t module_address7 = moduleBase + 0xD33C02;
-	JumpBack7 = module_address7 + 15;
-	Far_Hook((void*)module_address7, (void*)PlayerCoords, 15);
-	
-	// Psyche LOctopus / RRaven hook
-	uintptr_t module_address9 = moduleBase + 0xB7F83B;
-	JumpBack9 = module_address9 + 15;
-	Far_Hook((void*)module_address9, (void*)oht_OctRav, 15);
-	// Psyche CWolf hook
-	uintptr_t module_address10 = moduleBase + 0xFE7BCC;
-	JumpBack10 = module_address10 + 14;
-	Far_Hook((void*)module_address10, (void*)oht_CWolf, 14);
-	// Psyche Vamp hook
-	uintptr_t module_address11 = moduleBase + 0x1122ACB;
-	JumpBack11 = module_address11 + 14;
-	Far_Hook((void*)module_address11, (void*)oht_Vamp, 14);
-	// Psyche Gekkos hook
-	uintptr_t module_address12 = moduleBase + 0xB88382;
-	JumpBack12 = module_address12 + 14;
-	Far_Hook((void*)module_address12, (void*)oht_Gekkos, 14);
-	// Psyche Beautys hook
-	uintptr_t module_address13 = moduleBase + 0x11733E7;
-	JumpBack13 = module_address13 + 18;
-	Far_Hook((void*)module_address13, (void*)oht_Beautys, 18);
-	// Psyche regular enemy NPCs hook
-	uintptr_t module_address15 = moduleBase + 0xC5C288;
-	JumpBack15 = module_address15 + 15;
-	Far_Hook((void*)module_address15, (void*)oht_Enemy, 15);
-
-	// acquire weapon & change state call
-	Acquire_Weapon = (_Acquire_Weapon)(moduleBase + 0x6DC30);
-	// first-acquisition bookkeeping and HUD notification calls
-	Mark_Weapon_Discovered = (_Mark_Weapon_Discovered)(moduleBase + 0x8BEFE0);
-	Queue_Acquisition_Notification = (_Queue_Acquisition_Notification)(moduleBase + 0x4B7120);
-	// acquire bullet (ammo) and set amount call
-	Acquire_Bullet = (_Acquire_Bullet)(moduleBase + 0x6A700);
-	// acquire item and set amount call
-	Acquire_Item = (_Acquire_Item)(moduleBase + 0x6BEB0);
+	Acquire_Weapon = reinterpret_cast<_Acquire_Weapon>(FindAob("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 63 F9 8B F2 0F 29 74 24 20 0F 28 F2 83 FF 5E"));
+	Mark_Weapon_Discovered = reinterpret_cast<_Mark_Weapon_Discovered>(FindAob("40 53 48 83 EC 20 8B D9 E8 ?? ?? ?? ?? 44 8B C8 83 FB 60 7F ?? 8B C3 99 83 E2 1F"));
+	Queue_Acquisition_Notification = reinterpret_cast<_Queue_Acquisition_Notification>(FindAob("48 83 3D ?? ?? ?? ?? 00 74 ?? 83 3D ?? ?? ?? ?? 00 75 ?? 45 33 C0 C7 05 ?? ?? ?? ?? 01 00 00 00"));
+	Queue_Pickup_Message = reinterpret_cast<_Queue_Pickup_Message>(FindAob("8B 05 ?? ?? ?? ?? 48 8B D1 85 C0 79 04 33 C0 EB 10 FF C0 25 1F 00 00 80"));
+	Play_Pickup_Sound = reinterpret_cast<_Play_Pickup_Sound>(FindAob("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 40 8B 05 ?? ?? ?? ?? 41 8B F9 0B 05 ?? ?? ?? ??"));
+	Acquire_Bullet = reinterpret_cast<_Acquire_Bullet>(FindAob("48 89 5C 24 08 57 48 83 EC 30 4C 63 D1 33 DB 0F 29 74 24 20 0F 28 F2 8B FA 41 83 FA 43"));
+	Acquire_Item = reinterpret_cast<_Acquire_Item>(FindAob("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 48 63 D9"));
+	if (!Acquire_Weapon || !Mark_Weapon_Discovered || !Queue_Acquisition_Notification ||
+		!Queue_Pickup_Message || !Play_Pickup_Sound || !Acquire_Bullet || !Acquire_Item)
+		return false;
+	const uintptr_t weaponSite = reinterpret_cast<uintptr_t>(Acquire_Weapon);
+	const uintptr_t ammoCallSite = reinterpret_cast<uintptr_t>(Acquire_Bullet);
+	const uintptr_t itemSite = reinterpret_cast<uintptr_t>(Acquire_Item);
+	const uintptr_t discoverySite = reinterpret_cast<uintptr_t>(Mark_Weapon_Discovered);
+	if (std::memcmp(reinterpret_cast<const void*>(discoverySite + 0x2A), "\x48\x8B\x0D", 3) != 0 ||
+		std::memcmp(reinterpret_cast<const void*>(weaponSite + 0x29), "\x48\x8D\x05", 3) != 0 ||
+		std::memcmp(reinterpret_cast<const void*>(ammoCallSite + 0x27), "\x48\x8D\x05", 3) != 0 ||
+		std::memcmp(reinterpret_cast<const void*>(itemSite + 0x23), "\x48\x8D\x05", 3) != 0 ||
+		std::memcmp(reinterpret_cast<const void*>(itemSite + 0x2E), "\x48\x8D\xB8", 3) != 0)
+		return false;
+	playerStateSlot = ReassembleRelativeTarget(discoverySite + 0x2A, 3, 7);
+	weaponArrayBase = ReassembleRelativeTarget(weaponSite + 0x29, 3, 7);
+	ammoArrayBase = ReassembleRelativeTarget(ammoCallSite + 0x27, 3, 7);
+	int32_t itemArrayOffset{};
+	std::memcpy(&itemArrayOffset, reinterpret_cast<const void*>(itemSite + 0x31), sizeof(itemArrayOffset));
+	itemArrayBase = ReassembleRelativeTarget(itemSite + 0x23, 3, 7) + itemArrayOffset;
+	runGclScriptAddress = FindAob("48 89 5C 24 08 57 48 83 EC 20 48 8B C2 48 8B D9 48 8B C8 41 8B D0");
+	registerActorAddress = FindAob("40 53 56 41 54 48 83 EC 20 48 89 7C 24 48 48 8D 41 28 48 8B DA");
+	restoreActorVitalsAddress = FindAob("40 53 48 83 EC 20 8B 81 18 03 00 00 48 8B D9 8B 91 20 03 00 00");
+	if (!runGclScriptAddress || !registerActorAddress || !restoreActorVitalsAddress)
+		return false;
 
 	DXGI_SWAP_CHAIN_DESC sd;
 	ZeroMemory(&sd, sizeof(sd));
@@ -1460,7 +2488,7 @@ bool get_present_pointer()
 		device->Release();
 		//context->Release();
 		p_present_target = (present)p_vtable[8];
-		return true;
+		return MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
 	}
 	return false;
 }
@@ -1652,18 +2680,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 			if (!num4Last) {
 				stealthCamo_Flag = !stealthCamo_Flag;
 				
-				if (stealthCamo_Flag) {
-					mem::Patch(
-						reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),  // Destination Address
-						reinterpret_cast<const BYTE*>("\x31\xC0\x90\x90\x90"),  // Original Bytes to patch
-						5);
-				}
-				else {
-					mem::Patch(
-						reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),
-						reinterpret_cast<const BYTE*>("\xE8\x1B\x31\x01\x00"),
-						5);
-				}
+				SetSilentFootsteps(stealthCamo_Flag);
 
 				PlayToggleSound(stealthCamo_Flag);
 				num4Last = true;
@@ -1714,12 +2731,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 			if (!num8Last) {
 				items_Flag = !items_Flag;
 
-				mem::ToggleNop(
-					reinterpret_cast<BYTE*>(moduleBase + 0x6CE3B),  // destination address
-					reinterpret_cast<const BYTE*>("\x66\x89\x48\x14"),  // original bytes to restore
-					4,  // instruction length (4 bytes)
-					items_Flag
-				);
+				SetInfiniteItems(items_Flag);
 
 				PlayToggleSound(items_Flag);
 				num8Last = true;
@@ -1760,64 +2772,64 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	// player stats
 	if (toggle0)
 	{
-		uintptr_t health_ptr = mem::FindAddress(moduleBase + 0x23FED468, { });
-		*(uint16_t*)health_ptr = hpValue;
-	}
-	if (toggle11)
-	{
-		uintptr_t MGR_Health_ptr = mem::FindAddress(moduleBase + 0x23FED490,{ });
-		*(int*)MGR_Health_ptr = MGR_hpValue;
+		uintptr_t health_ptr = PlayerStatAddress(playerHealthOffset);
+		if (health_ptr) *(uint16_t*)health_ptr = hpValue;
 	}
 	if (toggle1)
 	{
-		uintptr_t psyche_ptr = mem::FindAddress(moduleBase + 0x23FED46C, { });
-		*(uint16_t*)psyche_ptr = psycheValue;
+		uintptr_t psyche_ptr = PlayerStatAddress(playerHealthOffset + 4);
+		if (psyche_ptr) *(uint16_t*)psyche_ptr = psycheValue;
 	}
 	if (toggle2)
 	{
-		uintptr_t stress_ptr = mem::FindAddress(moduleBase + 0x23FED470, { });
-		*(uint16_t*)stress_ptr = stressValue;
+		uintptr_t stress_ptr = PlayerStatAddress(playerHealthOffset + 8);
+		if (stress_ptr) *(uint16_t*)stress_ptr = stressValue;
 	}
 	if (toggle3)
 	{
-		uintptr_t battery_ptr = mem::FindAddress(moduleBase + 0x23FED472, { });
-		*(uint16_t*)battery_ptr = batteryValue;
+		uintptr_t battery_ptr = PlayerStatAddress(playerHealthOffset + 0xA);
+		if (battery_ptr) *(uint16_t*)battery_ptr = batteryValue;
 	}
 	if (toggle9)
 	{
-		uintptr_t drebinPoints_ptr = mem::FindAddress(moduleBase + 0x23FECAE0, { });
-		*(int*)drebinPoints_ptr = dpValue;
+		uintptr_t drebinPoints_ptr = PlayerStatAddress(0x1C0);
+		if (drebinPoints_ptr) *(int*)drebinPoints_ptr = dpValue;
+	}
+	if (toggle11)
+	{
+		uintptr_t MGR_Health_ptr = PlayerStatAddress(playerHealthOffset + 0x28);
+		if (MGR_Health_ptr) *(int*)MGR_Health_ptr = MGR_hpValue;
 	}
 	
 	// items
 	if (toggle10)
 	{
-		uintptr_t stunG_ptr = mem::FindAddress(moduleBase + 0x1D82318, { });
+		uintptr_t stunG_ptr = ammoArrayBase + 0x418;
 		*(uint16_t*)stunG_ptr = stunGValue;
 	}
 	if (toggle4)
 	{
-		uintptr_t ration_ptr = mem::FindAddress(moduleBase + 0x1D8436C, { });
+		uintptr_t ration_ptr = itemArrayBase + 0x5C;
 		*(uint16_t*)ration_ptr = rationValue;
 	}
 	if (toggle5)
 	{
-		uintptr_t noodles_ptr = mem::FindAddress(moduleBase + 0x1D843B4, { });
+		uintptr_t noodles_ptr = itemArrayBase + 0xA4;
 		*(uint16_t*)noodles_ptr = noodlesValue;
 	}
 	if (toggle6)
 	{
-		uintptr_t regain_ptr = mem::FindAddress(moduleBase + 0x1D843FC, { });
+		uintptr_t regain_ptr = itemArrayBase + 0xEC;
 		*(uint16_t*)regain_ptr = regainValue;
 	}
 	if (toggle7)
 	{
-		uintptr_t pentazemin_ptr = mem::FindAddress(moduleBase + 0x1D84444, { });
+		uintptr_t pentazemin_ptr = itemArrayBase + 0x134;
 		*(uint16_t*)pentazemin_ptr = pentazeminValue;
 	}
 	if (toggle8)
 	{
-		uintptr_t compress_ptr = mem::FindAddress(moduleBase + 0x1D8448C, { });
+		uintptr_t compress_ptr = itemArrayBase + 0x17C;
 		*(uint16_t*)compress_ptr = compressValue;
 	}
 	
@@ -1873,21 +2885,136 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					align_text("Numpad 1", ImGui::GetContentRegionAvail().x);
 
-					if (ImGui::Checkbox("Enemy", &enemy_Flag))
-					{
-						PlayToggleSound(enemy_Flag);
-					}
-					ImGui::Indent(42.0f);
-					if (enemy_Flag)
-					{
-						/*if (ImGui::Checkbox("One-Hit Kill", &ohk_Flag))
+					if (ImGui::TreeNode("Player")) {
+						ImGui::Indent(42.0f);
+						uintptr_t health_ptr = PlayerStatAddress(playerHealthOffset);
+						if (ImGui::Checkbox("##playerhealth", &toggle0))
 						{
-							PlayToggleSound(ohk_Flag);
+							if (health_ptr)
+								hpValue = *(uint16_t*)health_ptr;
+
+							PlayToggleSound(toggle0);
 						}
 						ImGui::SameLine();
-						HelpMarker("works on villain Beast forms like Laughing Octopus, Raging Raven, Crying Wolf, all their Beauty forms; Vamp, big Gekkos, and enemy NPCs");
-						align_text("Numpad 3", ImGui::GetContentRegionAvail().x + 42.0f);*/
+						if (health_ptr) // check if null ptr
+						{
+							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)health_ptr);
+							ImGui::SameLine();
+							ImGui::SetNextItemWidth(150.0f * scale);
+							if (ImGui::InputScalar("Player Health", ImGuiDataType_U16, (WORD*)((uintptr_t)health_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
+							{
+								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+							}
+						}
 
+						uintptr_t psyche_ptr = PlayerStatAddress(playerHealthOffset + 4);
+						if (ImGui::Checkbox("##psyche", &toggle1))
+						{
+							if (psyche_ptr)
+								psycheValue = *(uint16_t*)psyche_ptr;
+
+							PlayToggleSound(toggle1);
+						}
+						ImGui::SameLine();
+						if (psyche_ptr) // check if null ptr
+						{
+							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)psyche_ptr);
+							ImGui::SameLine();
+							ImGui::SetNextItemWidth(150.0f * scale);
+							if (ImGui::InputScalar("Psyche", ImGuiDataType_U16, (WORD*)((uintptr_t)psyche_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
+							{
+								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+							}
+						}
+						
+						uintptr_t stress_ptr = PlayerStatAddress(playerHealthOffset + 8);
+						if (ImGui::Checkbox("##stress", &toggle2))
+						{
+							if (stress_ptr)
+								stressValue = *(uint16_t*)stress_ptr;
+
+							PlayToggleSound(toggle2);
+						}
+						ImGui::SameLine();
+						if (stress_ptr) // check if null ptr
+						{
+							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)stress_ptr);
+							ImGui::SameLine();
+							ImGui::SetNextItemWidth(150.0f * scale);
+							if (ImGui::InputScalar("Stress", ImGuiDataType_U16, (WORD*)((uintptr_t)stress_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
+							{
+								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+							}
+						}
+
+						uintptr_t battery_ptr = PlayerStatAddress(playerHealthOffset + 0xA);
+						if (ImGui::Checkbox("##battery", &toggle3))
+						{
+							if (battery_ptr)
+								batteryValue = *(uint16_t*)battery_ptr;
+
+							PlayToggleSound(toggle3);
+						}
+						ImGui::SameLine();
+						if (battery_ptr) // check if null ptr
+						{
+							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)battery_ptr);
+							ImGui::SameLine();
+							ImGui::SetNextItemWidth(150.0f * scale);
+							if (ImGui::InputScalar("Battery", ImGuiDataType_U16, (WORD*)((uintptr_t)battery_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
+							{
+								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+							}
+						}
+
+						uintptr_t drebinPoints_ptr = PlayerStatAddress(0x1C0);
+						if (ImGui::Checkbox("##drebinpoints", &toggle9))
+						{
+							if (drebinPoints_ptr)
+								dpValue = *(int*)drebinPoints_ptr;
+
+							PlayToggleSound(toggle9);
+						}
+						ImGui::SameLine();
+						if (drebinPoints_ptr) // check if null ptr
+						{
+							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)drebinPoints_ptr);
+							ImGui::SameLine();
+							ImGui::SetNextItemWidth(300.0f * scale);
+							if (ImGui::InputScalar("Drebin Points (DP)", ImGuiDataType_S32, (int*)((uintptr_t)drebinPoints_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
+							{
+								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+							}
+						}
+
+						uintptr_t MGR_Health_ptr = PlayerStatAddress(playerHealthOffset + 0x28);
+						if (ImGui::Checkbox("##MGRHealth", &toggle11))
+						{
+							if (MGR_Health_ptr)
+								MGR_hpValue = *(int*)MGR_Health_ptr;
+
+							PlayToggleSound(toggle11);
+						}
+						ImGui::SameLine();
+						if (MGR_Health_ptr) // check if null ptr
+						{
+							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)MGR_Health_ptr);
+							ImGui::SameLine();
+							ImGui::SetNextItemWidth(150.0f * scale);
+							if (ImGui::InputScalar("Metal Gear Rex Health", ImGuiDataType_S32, (int*)((uintptr_t)MGR_Health_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
+							{
+								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+							}
+						}
+						ImGui::SameLine();
+						HelpMarker("Select the corresponding checkbox for any player stat to freeze its value");
+						ImGui::Unindent(42.0f);
+						ImGui::TreePop();
+					}
+
+					if (ImGui::TreeNode("Enemy"))
+					{
+						ImGui::Indent(42.0f);
 						if (ImGui::Checkbox("One-Hit Tranq", &oht_Flag))
 						{
 							PlayToggleSound(oht_Flag);
@@ -1909,154 +3036,21 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						}
 						ImGui::SameLine();
 						HelpMarker("For this, you don't need to enable both (this and the checkbox above) simultaneously. if you don't see an effect, try reloading checkpoint or your saved game after enabling both. this works fine on regular enemy NPCs, but I don't recommend using this with boss fights, for that, use One-Hit Tranq instead");
+						ImGui::Unindent(42.0f);
+						ImGui::TreePop();
 					}
-					ImGui::Unindent(42.0f);
 
-					if (ImGui::Checkbox("Player", &player_Flag))
+					if (ImGui::TreeNode("General Stats"))
 					{
-						PlayToggleSound(player_Flag);
+						ImGui::Indent(42.0f);
+						DrawGeneralStats(scale);
+						ImGui::Unindent(42.0f);
+						ImGui::TreePop();
 					}
-					
-					ImGui::Indent(42.0f);
-					if (player_Flag) {
-						uintptr_t health_ptr = mem::FindAddress(moduleBase + 0x23FED468, { });
-						if (ImGui::Checkbox("##playerhealth", &toggle0))
-						{
-							if (health_ptr)
-								hpValue = *(uint16_t*)health_ptr;
 
-							PlayToggleSound(toggle0);
-						}
-						ImGui::SameLine();
-						if (health_ptr) // check if null ptr
-						{
-							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)health_ptr);
-							ImGui::SameLine();
-							ImGui::SetNextItemWidth(150.0f * scale);
-							if (ImGui::InputScalar("Player Health", ImGuiDataType_U16, (WORD*)((uintptr_t)health_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
-							{
-								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
-							}
-						}
-
-						uintptr_t MGR_Health_ptr = mem::FindAddress(moduleBase + 0x23FED490, { });
-						if (ImGui::Checkbox("##MGRHealth", &toggle11))
-						{
-							if (MGR_Health_ptr)
-								MGR_hpValue = *(int*)MGR_Health_ptr;
-
-							PlayToggleSound(toggle11);
-						}
-						ImGui::SameLine();
-						if (MGR_Health_ptr) // check if null ptr
-						{
-							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)MGR_Health_ptr);
-							ImGui::SameLine();
-							ImGui::SetNextItemWidth(150.0f * scale);
-							if (ImGui::InputScalar("Metal Gear Rex Health", ImGuiDataType_S32, (int*)((uintptr_t)MGR_Health_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
-							{
-								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
-							}
-						}
-						
-						uintptr_t psyche_ptr = mem::FindAddress(moduleBase + 0x23FED46C, { });
-						if (ImGui::Checkbox("##psyche", &toggle1))
-						{
-							if (psyche_ptr)
-								psycheValue = *(uint16_t*)psyche_ptr;
-
-							PlayToggleSound(toggle1);
-						}
-						ImGui::SameLine();
-						if (psyche_ptr) // check if null ptr
-						{
-							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)psyche_ptr);
-							ImGui::SameLine();
-							ImGui::SetNextItemWidth(150.0f * scale);
-							if (ImGui::InputScalar("Psyche", ImGuiDataType_U16, (WORD*)((uintptr_t)psyche_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
-							{
-								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
-							}
-						}
-						
-						uintptr_t stress_ptr = mem::FindAddress(moduleBase + 0x23FED470, { });
-						if (ImGui::Checkbox("##stress", &toggle2))
-						{
-							if (stress_ptr)
-								stressValue = *(uint16_t*)stress_ptr;
-
-							PlayToggleSound(toggle2);
-						}
-						ImGui::SameLine();
-						if (stress_ptr) // check if null ptr
-						{
-							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)stress_ptr);
-							ImGui::SameLine();
-							ImGui::SetNextItemWidth(150.0f * scale);
-							if (ImGui::InputScalar("Stress", ImGuiDataType_U16, (WORD*)((uintptr_t)stress_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
-							{
-								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
-							}
-						}
-
-						uintptr_t battery_ptr = mem::FindAddress(moduleBase + 0x23FED472, { });
-						if (ImGui::Checkbox("##battery", &toggle3))
-						{
-							if (battery_ptr)
-								batteryValue = *(uint16_t*)battery_ptr;
-
-							PlayToggleSound(toggle3);
-						}
-						ImGui::SameLine();
-						if (battery_ptr) // check if null ptr
-						{
-							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)battery_ptr);
-							ImGui::SameLine();
-							ImGui::SetNextItemWidth(150.0f * scale);
-							if (ImGui::InputScalar("Battery", ImGuiDataType_U16, (WORD*)((uintptr_t)battery_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
-							{
-								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
-							}
-						}
-
-						uintptr_t drebinPoints_ptr = mem::FindAddress(moduleBase + 0x23FECAE0, { });
-						if (ImGui::Checkbox("##drebinpoints", &toggle9))
-						{
-							if (drebinPoints_ptr)
-								dpValue = *(int*)drebinPoints_ptr;
-
-							PlayToggleSound(toggle9);
-						}
-						ImGui::SameLine();
-						if (drebinPoints_ptr) // check if null ptr
-						{
-							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)drebinPoints_ptr);
-							ImGui::SameLine();
-							ImGui::SetNextItemWidth(300.0f * scale);
-							if (ImGui::InputScalar("Drebin Points (DP)", ImGuiDataType_S32, (int*)((uintptr_t)drebinPoints_ptr), NULL, NULL, NULL, ImGuiInputTextFlags_EnterReturnsTrue))
-							{
-								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
-							}
-						}
-						ImGui::SameLine();
-						HelpMarker("Check the corresponding box for any player stat to freeze its value");
-					}
-					ImGui::Unindent(42.0f);
-										
 					if (ImGui::Checkbox("Stealth Camo", &stealthCamo_Flag))
 					{
-						if (stealthCamo_Flag) {
-							mem::Patch(
-								reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),  // destination address
-								reinterpret_cast<const BYTE*>("\x31\xC0\x90\x90\x90"),  // xor eax,eax and nops. replacement bytes to patch
-								5);
-						}
-						else {
-							mem::Patch(
-								reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),
-								reinterpret_cast<const BYTE*>("\xE8\x1B\x31\x01\x00"),  // restore original bytes
-								5);
-						}
+						SetSilentFootsteps(stealthCamo_Flag);
 
 						PlayToggleSound(stealthCamo_Flag);
 					}
@@ -2121,12 +3115,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					
 					if (ImGui::Checkbox("Infinite Items", &items_Flag))
 					{
-						mem::ToggleNop(
-							reinterpret_cast<BYTE*>(moduleBase + 0x6CE3B),  // Destination Address
-							reinterpret_cast<const BYTE*>("\x66\x89\x48\x14"),  // Original Bytes to restore
-							4,  // Instruction Length (4 bytes)
-							items_Flag
-						);
+						SetInfiniteItems(items_Flag);
 
 						PlayToggleSound(items_Flag);
 					}
@@ -2134,14 +3123,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					HelpMarker("Enable then use any item to see effect. You must have at least 1 of the selected item");
 					align_text("Numpad 8", ImGui::GetContentRegionAvail().x);
 					
-					if (ImGui::Checkbox("some Item addresses", &itemsAddy_Flag))
-					{
-						PlayToggleSound(itemsAddy_Flag);
-					}
-
-					ImGui::Indent(42.0f);
-					if (itemsAddy_Flag) {
-						uintptr_t stunG_ptr = mem::FindAddress(moduleBase + 0x1D82318, { });
+					if (ImGui::TreeNode("some Item addresses")) {
+						ImGui::Indent(42.0f);
+						uintptr_t stunG_ptr = ammoArrayBase + 0x418;
 						if (ImGui::Checkbox("##stunG", &toggle10))
 						{
 							if (stunG_ptr)
@@ -2160,7 +3144,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t ration_ptr = mem::FindAddress(moduleBase + 0x1D8436C, { });
+						uintptr_t ration_ptr = itemArrayBase + 0x5C;
 						if (ImGui::Checkbox("##ration", &toggle4))
 						{
 							if (ration_ptr)
@@ -2180,7 +3164,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t noodles_ptr = mem::FindAddress(moduleBase + 0x1D843B4, { });
+						uintptr_t noodles_ptr = itemArrayBase + 0xA4;
 						if (ImGui::Checkbox("##noodles", &toggle5))
 						{
 							if (noodles_ptr)
@@ -2200,7 +3184,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t regain_ptr = mem::FindAddress(moduleBase + 0x1D843FC, { });
+						uintptr_t regain_ptr = itemArrayBase + 0xEC;
 						if (ImGui::Checkbox("##regain", &toggle6))
 						{
 							if (regain_ptr)
@@ -2219,7 +3203,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t pentazemin_ptr = mem::FindAddress(moduleBase + 0x1D84444, { });
+						uintptr_t pentazemin_ptr = itemArrayBase + 0x134;
 						if (ImGui::Checkbox("##pentazemin", &toggle7))
 						{
 							if (pentazemin_ptr)
@@ -2238,7 +3222,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t compress_ptr = mem::FindAddress(moduleBase + 0x1D8448C, { });
+						uintptr_t compress_ptr = itemArrayBase + 0x17C;
 						if (ImGui::Checkbox("##compress", &toggle8))
 						{
 							if (compress_ptr)
@@ -2257,9 +3241,10 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 						ImGui::SameLine();
-						HelpMarker("Check the corresponding box for any item to freeze its value");
+						HelpMarker("Select the corresponding checkbox for any item to freeze its value");
+						ImGui::Unindent(42.0f);
+						ImGui::TreePop();
 					}
-					ImGui::Unindent(42.0f);
 
 					ImGui::NewLine();
 					ImGui::PushID("MasterInventoryManager");
@@ -2414,25 +3399,35 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					{
 						if (isAttachmentCategory && !selectedEntry.isWeapon)
 						{
+							const bool alreadyOwned = Is_Weapon_In_Inventory(selectedEntry.id);
+							const int ammoId = Get_Suppressor_Bullet_ID(selectedEntry.id);
 							Give_Weapon(selectedEntry.id, 2, true);
-							Give_Bullet(Get_Suppressor_Bullet_ID(selectedEntry.id), bulletQuantity);
+							Give_Bullet(ammoId, bulletQuantity);
+							if (!alreadyOwned)
+								QueuePickupNotice(2, selectedEntry.id, 1);
 						}
 						else if (selectedEntry.isWeapon)
 						{
 							uint16_t targetState = static_cast<uint16_t>(w_StateOptions[masterWeaponStateIdx].stateValue);
+							const bool alreadyOwned = Is_Weapon_In_Inventory(selectedEntry.id);
 							Give_Weapon(selectedEntry.id, targetState, true);
+							if (!alreadyOwned && targetState != WeaponState::Unacquire_Weapon && targetState != 0xFFFF)
+								QueuePickupNotice(2, selectedEntry.id, 1);
 						}
 						else if (isBulletCategory)
 						{
 							Give_Bullet(selectedEntry.id, bulletQuantity);
+							if (bulletQuantity > 0)
+								QueuePickupNotice(1, selectedEntry.id, bulletQuantity);
 						}
 						else
 						{
 							uint16_t amountToGive = Is_Consumable_Item(selectedEntry.id) ? static_cast<uint16_t>(itemQuantity) : 1;
+							const bool alreadyOwned = Is_Item_In_Inventory(selectedEntry.id);
 							Give_Item(selectedEntry.id, amountToGive, true);
+							if (amountToGive > 0 && (!Is_One_Time_Item_Category(masterCategoryIdx) || !alreadyOwned))
+								QueuePickupNotice(0, selectedEntry.id, amountToGive);
 						}
-
-						PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 					}
 
 					if (isAttachmentCategory)
@@ -2497,7 +3492,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 						}
 						ImGui::SameLine();
-						HelpMarker("Gives every entry in this category without queuing acquisition notifications");
+						HelpMarker("Gives every entry in this category");
 					}
 					ImGui::PopID();
 
@@ -2506,7 +3501,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 				if (ImGui::BeginTabItem("Movement"))
 				{
-					if (ImGui::Checkbox("Fly/Super Run", &speed1_Flag))
+					if (ImGui::Checkbox("Player Fly/Super Run", &speed1_Flag))
 					{
 						PlayToggleSound(speed1_Flag);
 					}
@@ -2516,11 +3511,10 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 					if (speed1_Flag)
 					{
-						ImGui::Text("Edit Speed Modifier");
+						ImGui::Text("Player Speed Modifier");
 						ImGui::SameLine();
 						ImGui::SetNextItemWidth(400.0f * scale);
 						ImGui::SliderFloat("##SpeedSlider", &playerSpeed, 20.0f, 400.0f, "%.1f");
-						
 					}
 
 					if (ImGui::TreeNode("Player Coordinates"))
@@ -2554,8 +3548,128 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					ImGui::EndTabItem();
 				}
 
+				/*if (ImGui::BeginTabItem("Actors"))
+				{
+					ImGui::Text("NPC Spawner");
+					ImGui::Separator();
+
+					static constexpr const char* stages[] =
+					{
+						"Act 1 - Middle East",
+						"Act 2 - South America",
+						"Act 3 - Eastern Europe",
+						"Act 5 - Outer Haven",
+						"Event / Other",
+					};
+					ImGui::Text("Select Stage");
+					ImGui::SetNextItemWidth(450.0f * scale);
+					if (ImGui::BeginCombo("##NpcStageCombo", stages[g_SelectedNpcCategory]))
+					{
+						for (int i = 0; i < IM_ARRAYSIZE(stages); ++i)
+						{
+							const bool selected = (g_SelectedNpcCategory == i);
+							if (ImGui::Selectable(stages[i], selected))
+							{
+								g_SelectedNpcCategory = i;
+								g_SelectedNpc = 0;
+							}
+							if (selected)
+								ImGui::SetItemDefaultFocus();
+						}
+						ImGui::EndCombo();
+					}
+
+					std::vector<const NpcDefinition*> visibleNpcs;
+					for (const auto& npc : g_NpcDefinitions)
+					{
+						if (std::strcmp(npc.stage, stages[g_SelectedNpcCategory]) == 0)
+							visibleNpcs.push_back(&npc);
+					}
+
+					if (g_SelectedNpc >= static_cast<int>(visibleNpcs.size()))
+						g_SelectedNpc = 0;
+					ImGui::Text("Select NPC");
+					ImGui::SetNextItemWidth(450.0f * scale);
+					if (!visibleNpcs.empty() && ImGui::BeginCombo("##NpcCombo", visibleNpcs[g_SelectedNpc]->name))
+					{
+						for (int i = 0; i < static_cast<int>(visibleNpcs.size()); ++i)
+						{
+							const bool selected = (g_SelectedNpc == i);
+							if (ImGui::Selectable(visibleNpcs[i]->name, selected))
+								g_SelectedNpc = i;
+							if (selected)
+								ImGui::SetItemDefaultFocus();
+						}
+						ImGui::EndCombo();
+					}
+
+					ImGui::SetNextItemWidth(300.0f * scale);
+					ImGui::SliderFloat("Spawn Distance", &g_NpcSpawnDistance, 300.0f, 5000.0f, "%.0f");
+
+					if (!visibleNpcs.empty())
+					{
+						const NpcDefinition& selectedNpc = *visibleNpcs[g_SelectedNpc];
+						if (selectedNpc.hasSpawnProfile && ImGui::Button("Spawn NPC"))
+						{
+							g_QueuedNpcProgram.store(static_cast<uint32_t>(selectedNpc.programId), std::memory_order_relaxed);
+							g_NpcSpawnStatus.store(NpcSpawnStatus::Queued, std::memory_order_release);
+							g_NpcSpawnRequested.store(true, std::memory_order_release);
+						}
+						else if (!selectedNpc.hasSpawnProfile)
+						{
+							ImGui::BeginDisabled();
+							ImGui::Button("Spawn NPC");
+							ImGui::EndDisabled();
+						}
+						ImGui::SameLine();
+						HelpMarker("Spawned NPCs initially lack a stage-assigned AI job, so their sight, hearing, and world interaction remain inactive. Bump into or attack an NPC to aggro it and activate its combat behavior.");
+					}
+
+					switch (g_NpcSpawnStatus.load(std::memory_order_acquire))
+					{
+					case NpcSpawnStatus::Queued: ImGui::Text("Status: queued..."); break;
+					case NpcSpawnStatus::Success: ImGui::TextColored(ImVec4(0.3f, 1.0f, 0.3f, 1.0f), "Status: actor spawned"); break;
+					case NpcSpawnStatus::PlayerUnavailable: ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Status: player coordinates unavailable"); break;
+					case NpcSpawnStatus::ActorCaptureFailed: ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Status: spawn returned no actor"); break;
+					case NpcSpawnStatus::ActorInitializationFailed: ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Status: actor initialization failed safely"); break;
+					case NpcSpawnStatus::UnsupportedSpawnProfile: ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "Status: no safe stage spawn profile"); break;
+					default: break;
+					}
+
+					ImGui::EndTabItem();
+				}*/
+
 				if (ImGui::BeginTabItem("Misc"))
 				{
+					if (ImGui::Checkbox("Custom FPS Limit", &customFpsEnabled))
+					{
+						fpsTargetOverride.store(customFpsEnabled ? committedFpsLimit : -1, std::memory_order_relaxed);
+						lastFpsPacedCounter = 0;
+						fontManager.SetFpsLimit(customFpsEnabled, committedFpsLimit);
+						PlayToggleSound(customFpsEnabled);
+					}
+					ImGui::SameLine();
+					HelpMarker("Enter a whole-number FPS limit, then press Enter to apply it. A value of 0 unlocks the frame rate.");
+					if (customFpsEnabled)
+					{
+						ImGui::SetNextItemWidth(180.0f * scale);
+						if (ImGui::InputInt("FPS Limit", &fpsLimitInput, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue))
+						{
+							committedFpsLimit = fpsLimitInput <= 0 ? 0 : std::clamp(fpsLimitInput, 10, 1000);
+							fpsLimitInput = committedFpsLimit;
+							fpsTargetOverride.store(committedFpsLimit, std::memory_order_relaxed);
+							lastFpsPacedCounter = 0;
+							fontManager.SetFpsLimit(customFpsEnabled, committedFpsLimit);
+							PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
+						}
+
+						if (measuredGameFps > 0.0f)
+							ImGui::Text("Current Game FPS: %.1f", measuredGameFps);
+						else
+							ImGui::Text("Current Game FPS: measuring...");
+					}
+
+					ImGui::NewLine();
 					fontManager.FontCombo(dll_handle);
 					fontManager.ColorControls(dll_handle);
 					ImGui::EndTabItem();
@@ -2563,7 +3677,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 				if (ImGui::BeginTabItem("Notes"))
 				{
-					ImGui::Text("Check the corresponding box for any player stat (psyche, stress, etc) or item (ration, noodles, etc) to freeze the value");
+					ImGui::Text("Select the corresponding checkbox for any player stat (psyche, stress, etc) or item (ration, noodles, etc) to freeze its value");
 					ImGui::EndTabItem();
 				}
 
@@ -2581,7 +3695,8 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	p_context->OMSetRenderTargets(1, &mainRenderTargetView, NULL);
 	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
-	const auto result = p_present(p_swap_chain, sync_interval, flags);
+	UpdateCustomFpsLimit();
+	const auto result = p_present(p_swap_chain, customFpsEnabled ? 0 : sync_interval, flags);
 	if (Detach_ImGui)
 		Shutdown();
 	return result;
@@ -2597,6 +3712,7 @@ DWORD __stdcall EjectThread(LPVOID lpParameter)
 void Shutdown()
 {
 	fontManager.SaveConfiguration();
+	deactivate_All();
 	// Cleanup
 	if (MH_DisableHook(MH_ALL_HOOKS) != MH_OK)
 	{
@@ -2607,84 +3723,7 @@ void Shutdown()
 		return;
 	}
 
-	// ******* Restore bytes back when uninjecting cheat ******** //
-
-	// Invulnerable hook
-	uintptr_t module_address0 = moduleBase + 0x96BCE0;
-	setmemory_back((void*)module_address0, (BYTE*)"\x48\x8B\xC4\x55\x53\x56\x57\x48\x8D\x68\xA1\x48\x81\xEC\xD8\x00\x00\x00",18);
-
-	// Infinite Health hook
-	uintptr_t module_address1 = moduleBase + 0x96C563;
-	setmemory_back((void*)module_address1, (BYTE*)"\x66\x41\x89\x89\x48\x0B\x00\x00\xF6\x87\x04\x02\x00\x00\x04", 15);
-	
-	// Enemy State hook
-	uintptr_t module_address14 = moduleBase + 0xB8824E;
-	setmemory_back((void*)module_address14, (BYTE*)"\x8B\x87\x24\x03\x00\x00\xF7\xD8\x48\x63\xC8\x48\xC1\xF9\x3F", 15);
-
-	// No Reload hook
-	uintptr_t module_address3 = moduleBase + 0x6E25D;
-	setmemory_back((void*)module_address3, (BYTE*)"\x66\x89\x4B\x30\x45\x85\xD2\x0F\x8E\x5D\x01\x00\x00\x48\x8B\x05\xA7\x7C\xD1\x01", 20);
-
-	// Infinite Ammo (Firearms) hook
-	uintptr_t module_address4 = moduleBase + 0x6E2C7;
-	setmemory_back((void*)module_address4, (BYTE*)"\x66\x41\x89\x80\xA0\x00\x00\x00\x40\x84\x73\x2C\x0F\x84\xEE\x00\x00\x00", 18);
-	// Infinite Ammo (Throwables) hook
-	uintptr_t module_address16 = moduleBase + 0x6E3B6;
-	setmemory_back((void*)module_address16, (BYTE*)"\x66\x41\x0F\x45\x80\xA0\x00\x00\x00\x66\x41\x89\x80\xA0\x00\x00\x00", 17);
-
-	// Infinite Suppressors hook
-	uintptr_t module_address8 = moduleBase + 0x6E2EA;
-	setmemory_back((void*)module_address8, (BYTE*)"\x66\xFF\x48\x30\x48\x8D\x14\x49\x66\xFF\x8C\xD7\xA0\x00\x00\x00",16);
-
-	// Stealth Camo hook
-	uintptr_t module_address5 = moduleBase + 0x8DAB0D;
-	setmemory_back((void*)module_address5, (BYTE*)"\x41\xD3\xE0\x48\x8D\x05\xA5\xA6\x5D\x23\x42\x8B\x04\x88", 14);
-	// Stealth (Overdrive) hook
-	uintptr_t module_address17 = moduleBase + 0xB3D360;
-	setmemory_back((void*)module_address17, (BYTE*)"\x40\x53\x48\x83\xEC\x20\x48\x8B\xD9\xE8\x22\x01\x00\x00", 14);
-	// Stealth (Ghost) hook
-	uintptr_t module_address18 = moduleBase + 0xB46440;
-	setmemory_back((void*)module_address18, (BYTE*)"\x40\x55\x56\x57\x41\x56\x48\x83\xEC\x68\x45\x33\xF6\x48\x8B\xFA", 16);
-	// No Alerts hook
-	uintptr_t module_address2 = moduleBase + 0xB5F120;
-	setmemory_back((void*)module_address2, (BYTE*)"\x48\x89\x4C\x24\x08\x53\x48\x81\xEC\x90\x00\x00\x00\x48\x8B\xD9", 16);
-	
-	mem::Patch(
-		reinterpret_cast<BYTE*>(moduleBase + 0xB2A240),
-		reinterpret_cast<const BYTE*>("\xE8\x1B\x31\x01\x00"),  // restore original bytes for silent footsteps stealth cheat
-		5);
-
-	mem::Patch(
-		reinterpret_cast<BYTE*>(moduleBase + 0x6CE3B),
-		reinterpret_cast<const BYTE*>("\x66\x89\x48\x14"),  // restore bytes for infinite items cheat
-		4);
-
-	// Get View Angles hook
-	uintptr_t module_address6 = moduleBase + 0xBABCA;
-	setmemory_back((void*)module_address6, (BYTE*)"\xF3\x0F\x7F\x51\x10\x0F\x28\x15\x1A\x75\x5A\x01\x66\x41\x0F\x38\x00\xD7", 18);
-
-	// Get Player Coordinates hook
-	uintptr_t module_address7 = moduleBase + 0xD33C02;
-	setmemory_back((void*)module_address7, (BYTE*)"\xF3\x0F\x11\x53\x18\x48\x8B\x93\x98\x01\x00\x00\x48\x85\xD2", 15);
-
-	// Psyche LOctopus/RRaven hook
-	uintptr_t module_address9 = moduleBase + 0xB7F83B;
-	setmemory_back((void*)module_address9, (BYTE*)"\x48\xC1\xF9\x3F\x23\xC8\x03\xCA\x41\x89\x88\x1C\x03\x00\x00", 15);
-	// Psyche CWolf hook
-	uintptr_t module_address10 = moduleBase + 0xFE7BCC;
-	setmemory_back((void*)module_address10, (BYTE*)"\x23\xC1\x48\x8B\xCF\x89\x83\x1C\x03\x00\x00\x8D\x42\x01", 14);
-	// Psyche Vamp hook
-	uintptr_t module_address11 = moduleBase + 0x1122ACB;
-	setmemory_back((void*)module_address11, (BYTE*)"\x48\xC1\xF9\x3F\x23\xC8\x89\x8B\x24\x03\x00\x00\x8B\xD1", 14);
-	// Psyche Gekkos hook
-	uintptr_t module_address12 = moduleBase + 0xB88382;
-	setmemory_back((void*)module_address12, (BYTE*)"\x66\x89\x97\x40\x03\x00\x00\x0F\xB7\x87\x42\x03\x00\x00", 14);
-	// Psyche Beautys hook
-	uintptr_t module_address13 = moduleBase + 0x11733E7;
-	setmemory_back((void*)module_address13, (BYTE*)"\x89\x85\x1C\x03\x00\x00\x01\x9F\x7C\x46\x00\x00\x8B\x95\x1C\x03\x00\x00", 18);
-	// Psyche regular Enemy NPCs hook
-	uintptr_t module_address15 = moduleBase + 0xC5C288;
-	setmemory_back((void*)module_address15, (BYTE*)"\x8B\x83\x24\x03\x00\x00\xF7\xD8\x48\x63\xC8\x48\xC1\xF9\x3F", 15);
+	// MinHook restores every AOB hook; deactivate_All restores the two direct patches.
 
 	ImGui_ImplDX11_Shutdown();
 	ImGui_ImplWin32_Shutdown();
@@ -2702,24 +3741,48 @@ void Shutdown()
 int WINAPI main()
 {
 	Sleep(3000);
-
-	if (!get_present_pointer())
-	{
-		return 1;
-	}
+	customFpsEnabled = fontManager.IsFpsLimitEnabled();
+	fpsLimitInput = committedFpsLimit = fontManager.GetFpsLimit();
+	fpsTargetOverride.store(customFpsEnabled ? committedFpsLimit : -1, std::memory_order_relaxed);
 
 	MH_STATUS status = MH_Initialize();
 	if (status != MH_OK)
-	{
 		return 1;
+	auto fail = []() {
+		deactivate_All();
+		MH_DisableHook(MH_ALL_HOOKS);
+		MH_Uninitialize();
+		return 1;
+	};
+
+	if (!get_present_pointer())
+		return fail();
+
+	void* gameAllocatorTarget = reinterpret_cast<void*>(FindAob("48 89 5C 24 18 48 89 6C 24 20 56 57 41 57 48 83 EC 60 45 33 FF 49 8B F0"));
+	void* stageRecordLookupTarget = reinterpret_cast<void*>(FindAob("48 83 EC 28 E8 ?? ?? ?? ?? 48 85 C0 75 05 48 83 C4 28 C3 48 83 C0 14"));
+	if (!gameAllocatorTarget || !stageRecordLookupTarget)
+		return fail();
+	if (MH_CreateHook(gameAllocatorTarget, &HookGameAllocator, reinterpret_cast<void**>(&g_OriginalGameAllocator)) != MH_OK) {
+		return fail();
+	}
+	if (MH_CreateHook(stageRecordLookupTarget, &HookStageRecordLookup,
+		reinterpret_cast<void**>(&g_OriginalStageRecordLookup)) != MH_OK) {
+		return fail();
+	}
+
+	if (MH_EnableHook(gameAllocatorTarget) != MH_OK) {
+		return fail();
+	}
+	if (MH_EnableHook(stageRecordLookupTarget) != MH_OK) {
+		return fail();
 	}
 
 	if (MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present)) != MH_OK) {
-		return 1;
+		return fail();
 	}
 
 	if (MH_EnableHook(p_present_target) != MH_OK) {
-		return 1;
+		return fail();
 	}
 		
 	while (true)

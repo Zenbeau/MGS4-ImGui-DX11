@@ -5,6 +5,7 @@ ALIGN 16
 
 EXTERN JumpBack13 : QWORD
 EXTERN oht_Flag : BYTE
+EXTERN beautyStressOffset : QWORD
 
 oht_Beautys PROC
 newmem:
@@ -14,7 +15,8 @@ newmem:
 
 originalcode:
   mov [rbp+0000031Ch],eax
-  add [rdi+0000467Ch],ebx
+  mov rdx,[beautyStressOffset]
+  add [rdi+rdx],ebx
   mov edx,[rbp+0000031Ch]
   jmp [JumpBack13]
 

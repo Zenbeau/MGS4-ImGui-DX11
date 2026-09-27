@@ -5,7 +5,7 @@ ALIGN 16
 
 EXTERN JumpBack4 : QWORD
 EXTERN infiniteAmmo_Flag : BYTE
-EXTERN conditionaljumpA : QWORD
+EXTERN conditionaljumpAmmo : QWORD
 
 InfiniteAmmoF PROC
 newmem:
@@ -24,7 +24,7 @@ originalcode:
   jmp [JumpBack4]
 
 conditionA:
-  jmp [conditionaljumpA]
+  jmp [conditionaljumpAmmo]
 
 InfiniteAmmoF ENDP
 END

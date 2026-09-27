@@ -88,12 +88,12 @@ public:
             PlaySoundA(MAKEINTRESOURCEA(102), dllHandle, SND_RESOURCE | SND_ASYNC);
         }
         if (ImGui::Button("Restore Original Color Scheme", ImVec2(width * 2.0f + spacing, 0.0f))) {
-accentColor = originalAccentColor;
-textColor = originalTextColor;
-darkNeutralColor = originalDarkNeutralColor;
-hoverNeutralColor = originalHoverNeutralColor;
-windowBackgroundColor = originalWindowBackgroundColor;
-menuTransparency = originalMenuTransparency;
+            accentColor = originalAccentColor;
+            textColor = originalTextColor;
+            darkNeutralColor = originalDarkNeutralColor;
+            hoverNeutralColor = originalHoverNeutralColor;
+            windowBackgroundColor = originalWindowBackgroundColor;
+            menuTransparency = originalMenuTransparency;
             saveSettings = true;
             PlaySoundA(MAKEINTRESOURCEA(102), dllHandle, SND_RESOURCE | SND_ASYNC);
         }
@@ -103,6 +103,13 @@ menuTransparency = originalMenuTransparency;
     }
 
     void SaveConfiguration() const { SaveSettings(); }
+    bool IsFpsLimitEnabled() const noexcept { return fpsLimitEnabled; }
+    int GetFpsLimit() const noexcept { return fpsLimit; }
+    void SetFpsLimit(bool enabled, int limit) {
+        fpsLimitEnabled = enabled;
+        fpsLimit = limit <= 0 ? 0 : ClampValue(limit, 10, 1000);
+        SaveSettings();
+    }
     float GetCurrentFontSize() const noexcept { return GetFontSizeFromIndex(selectedIndex); }
     float GetScale() const noexcept { return GetCurrentFontSize() / 35.0f; }
 
@@ -167,6 +174,8 @@ private:
     ImVec4 savedWindowBackgroundColor{ windowBackgroundColor };
     float savedMenuTransparency{ menuTransparency };
     bool hasSavedColorScheme{ false };
+    bool fpsLimitEnabled{ false };
+    int fpsLimit{ 60 };
 
     static ImVec4 ScaledColor(const ImVec4& color, float brightness, float alpha) noexcept {
         return ImVec4(ClampValue(color.x * brightness, 0.0f, 1.0f),
@@ -216,6 +225,12 @@ private:
             const std::string value = line.substr(separator + 1);
             if (key == "FontIndex") {
                 try { selectedIndex = ClampValue(std::stoi(value), 0, 4); } catch (...) {}
+            } else if (key == "FpsLimitEnabled") fpsLimitEnabled = value == "1";
+            else if (key == "FpsLimit") {
+                try {
+                    const int parsed = std::stoi(value);
+                    fpsLimit = parsed <= 0 ? 0 : ClampValue(parsed, 10, 1000);
+                } catch (...) {}
             } else if (key == "AccentColor") ParseColor(value, accentColor);
             else if (key == "TextColor") ParseColor(value, textColor);
             else if (key == "DarkNeutralColor") ParseColor(value, darkNeutralColor);
@@ -249,6 +264,8 @@ private:
         if (!file)
             return;
         file << "FontIndex=" << selectedIndex << '\n'
+            << "FpsLimitEnabled=" << (fpsLimitEnabled ? 1 : 0) << '\n'
+            << "FpsLimit=" << fpsLimit << '\n'
             << "AccentColor=" << accentColor.x << ',' << accentColor.y << ',' << accentColor.z << '\n'
             << "TextColor=" << textColor.x << ',' << textColor.y << ',' << textColor.z << '\n'
             << "DarkNeutralColor=" << darkNeutralColor.x << ',' << darkNeutralColor.y << ',' << darkNeutralColor.z << '\n'

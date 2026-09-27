@@ -3,25 +3,21 @@
 .CODE
 ALIGN 16
 
-EXTERN moduleBase : QWORD
 EXTERN JumpBack5 : QWORD
 EXTERN stealthCamo_Flag : BYTE
+EXTERN stealthCamoDefaultBits : QWORD
 
 StealthCamo PROC
-newmem:
   cmp byte ptr [stealthCamo_Flag],0
   je originalcode
-  push rax
-  mov rax,[moduleBase]
-  mov dword ptr [rax + 23EB51D0h],512
-  pop rax
-  
+  cmp ecx,0A9h
+  jne originalcode
+  mov eax,200h
+  ret
+
 originalcode:
-  shl r8d,cl
-  ;Original code:lea rax,[mgs4.exe+23EB51BC]
-  mov rax,[moduleBase]
-  lea rax,[rax + 23EB51BCh]
-  mov eax,[rax+r9*4]
+  mov rax,[stealthCamoDefaultBits]
+  mov eax,[rax]
   jmp [JumpBack5]
 StealthCamo ENDP
 END

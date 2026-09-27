@@ -217,6 +217,7 @@
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </MASM>
     <MASM Include="src\StealthCamo.asm" />
+    <MASM Include="src\StealthCamoHud.asm" />
     <MASM Include="src\ViewAngles.asm" />
   </ItemGroup>
   <ItemGroup>
