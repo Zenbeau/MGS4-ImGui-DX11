@@ -65,32 +65,6 @@ uintptr_t runGclScriptAddress{};
 uintptr_t registerActorAddress{};
 uintptr_t restoreActorVitalsAddress{};
 
-struct PickupNotice
-{
-	uint32_t category{};
-	uint32_t id{};
-	uint32_t quantity{};
-	uint32_t ammoId{};
-	uint32_t reserved{};
-	uint32_t mode{};
-	uint8_t padding[9]{};
-	uint8_t flags{};
-	uint8_t trailing[6]{};
-};
-static_assert(sizeof(PickupNotice) == 0x28 && offsetof(PickupNotice, flags) == 0x21);
-
-std::mutex pickupNoticeMutex;
-std::vector<PickupNotice> pendingPickupNotices;
-std::atomic<bool> pickupNoticePending{ false };
-void ProcessPickupNotices();
-
-void ClearPickupNotices()
-{
-	std::lock_guard<std::mutex> lock(pickupNoticeMutex);
-	pendingPickupNotices.clear();
-	pickupNoticePending.store(false, std::memory_order_release);
-}
-
 // Invulnerable
 uintptr_t JumpBack0{};
 bool invulnerable_Flag{ 0 };
@@ -345,41 +319,30 @@ void SetInfiniteItems(bool enabled)
 	ToggleCodePatch(infiniteItemsPatch, enabled, replacement);
 }
 
-void deactivate_All()
+struct PickupNotice
 {
-	ClearPickupNotices();
-	customFpsEnabled = false;
-	fpsTargetOverride.store(-1, std::memory_order_relaxed);
-	lastFpsPacedCounter = 0;
-	invulnerable_Flag = false;
-	//ohk_Flag = false;
-	oht_Flag = false;
-	KillAllEnemies_Flag = false;
-	SleepAllEnemies_Flag = false;
-	infiniteHP_Flag = false;
-	NoReload_Flag = false;
-	infiniteAmmo_Flag = false;
-	InfiniteSuppressors_Flag = false;
-	stealthCamo_Flag = false;
-	Stealth_Overdrive_Flag = false;
-	Stealth_Ghost_Flag = false;
-	speed1_Flag = false;
-	items_Flag = false;
-	toggle0 = false;
-	toggle1 = false;
-	toggle2 = false;
-	toggle3 = false;
-	toggle4 = false;
-	toggle5 = false;
-	toggle6 = false;
-	toggle7 = false;
-	toggle8 = false;
-	toggle9 = false;
-	toggle10 = false;
-	toggle11 = false;
+	uint32_t category{};
+	uint32_t id{};
+	uint32_t quantity{};
+	uint32_t ammoId{};
+	uint32_t reserved{};
+	uint32_t mode{};
+	uint8_t padding[9]{};
+	uint8_t flags{};
+	uint8_t trailing[6]{};
+};
+static_assert(sizeof(PickupNotice) == 0x28 && offsetof(PickupNotice, flags) == 0x21);
 
-	SetSilentFootsteps(false);
-	SetInfiniteItems(false);
+std::mutex pickupNoticeMutex;
+std::vector<PickupNotice> pendingPickupNotices;
+std::atomic<bool> pickupNoticePending{ false };
+void ProcessPickupNotices();
+
+void ClearPickupNotices()
+{
+	std::lock_guard<std::mutex> lock(pickupNoticeMutex);
+	pendingPickupNotices.clear();
+	pickupNoticePending.store(false, std::memory_order_release);
 }
 
 uintptr_t PlayerStatAddress(uintptr_t offset)
@@ -2354,6 +2317,43 @@ void UpdateCustomFpsLimit()
 	}
 }
 
+void deactivate_All()
+{
+	ClearPickupNotices();
+	customFpsEnabled = false;
+	fpsTargetOverride.store(-1, std::memory_order_relaxed);
+	lastFpsPacedCounter = 0;
+	invulnerable_Flag = false;
+	//ohk_Flag = false;
+	oht_Flag = false;
+	KillAllEnemies_Flag = false;
+	SleepAllEnemies_Flag = false;
+	infiniteHP_Flag = false;
+	NoReload_Flag = false;
+	infiniteAmmo_Flag = false;
+	InfiniteSuppressors_Flag = false;
+	stealthCamo_Flag = false;
+	Stealth_Overdrive_Flag = false;
+	Stealth_Ghost_Flag = false;
+	speed1_Flag = false;
+	items_Flag = false;
+	toggle0 = false;
+	toggle1 = false;
+	toggle2 = false;
+	toggle3 = false;
+	toggle4 = false;
+	toggle5 = false;
+	toggle6 = false;
+	toggle7 = false;
+	toggle8 = false;
+	toggle9 = false;
+	toggle10 = false;
+	toggle11 = false;
+
+	SetSilentFootsteps(false);
+	SetInfiniteItems(false);
+}
+
 // Hook into rendering process of DirectX | Retrieve function pointer to 'present' function which is used for DirectX apps
 typedef long(__stdcall* present)(IDXGISwapChain*, UINT, UINT);
 present p_present;
@@ -2361,21 +2361,55 @@ present p_present_target;
 bool get_present_pointer()
 {
 	// Resolve each site uniquely before touching the game's code.
+	// Hook signatures.
 	constexpr auto noReloadSig = "66 89 4B 30 45 85 D2 0F 8E ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 45 33 C9";
 	constexpr auto ammoSig = "66 41 89 80 A0 00 00 00 40 84 73 2C 0F 84 ?? ?? ?? ??";
 	constexpr auto camoEnemySig = "8B 05 ?? ?? ?? ?? BA 01 00 00 00 FF C0 4C 63 C0";
 	constexpr auto camoHudSig = "44 8B CA 85 D2 74 ?? 48 83 C1 F8 90 41 8B D1 45 8B C1 48 C1 EA 05 41 83 E0 1F 41 8B 14 92 44 0F A3 C2 72 ??";
 	constexpr auto overdriveSig = "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ??";
+	constexpr auto invulnerableSig = "48 8B C4 55 53 56 57 48 8D 68 A1 48 81 EC D8 00 00 00";
+	constexpr auto healthSig = "66 41 89 89 ?? ?? ?? ?? F6 87 04 02 00 00 04 75 ?? 48 8B 07";
+	constexpr auto enemyStateSig = "8B 87 24 03 00 00 F7 D8 48 63 C8 48 C1 F9 3F 48 83 C1 01 74 ?? 83 4F 68 10";
+	constexpr auto throwableAmmoSig = "48 85 C9 66 41 0F 45 80 A0 00 00 00 66 41 89 80 A0 00 00 00";
+	constexpr auto suppressorsSig = "66 FF 48 30 48 8D 14 49 66 FF 8C D7 A0 00 00 00";
+	constexpr auto ghostSig = "40 55 56 57 41 56 48 83 EC 68 45 33 F6";
+	constexpr auto noAlertsSig = "48 89 4C 24 08 53 48 81 EC 90 00 00 00";
+	constexpr auto viewAnglesSig = "4C 8D 46 40 48 8B D6 49 8B C8 E8 ?? ?? ?? ?? 4C 8D 8E 00 01 00 00";
+	constexpr auto playerCoordsSig = "F3 0F 11 53 18 48 8B 93 98 01 00 00 48 85 D2";
+	constexpr auto octopusRavenSig = "48 C1 F9 3F 23 C8 03 CA 41 89 88 1C 03 00 00";
+	constexpr auto wolfSig = "23 C1 48 8B CF 89 83 1C 03 00 00 8D 42 01 89 83 28 04 00 00 E8 ?? ?? ?? ?? 84 C0";
+	constexpr auto vampSig = "48 C1 F9 3F 23 C8 89 8B 24 03 00 00 8B D1";
+	constexpr auto gekkoSig = "66 89 97 40 03 00 00 0F B7 87 42 03 00 00";
+	constexpr auto beautySig = "89 85 1C 03 00 00 01 9F ?? ?? ?? ?? 8B 95 1C 03 00 00";
+	constexpr auto enemyPsycheSig = "8B 83 24 03 00 00 F7 D8 48 63 C8 48 C1 F9 3F 48 83 C1 01 0F 85 ?? ?? ?? ?? 8B 83 1C 03 00 00 F7 D8 48 63 C8 48 C1 F9 3F 48 83 C1 01 0F 85 ?? ?? ?? ?? 0F BF 93 C0 00 00 00 41 BE 10 27 00 00";
+
+	// Supporting lookups and code patches.
+	constexpr auto targetFpsSig = "40 55 48 8B EC 48 83 EC 50 8B 05 ?? ?? ?? ?? 83 F8 FF 0F 85 ?? ?? ?? ?? E8 ?? ?? ?? ?? 3D 80 00 00 00";
+	constexpr auto demoUpdateSig = "48 89 5C 24 20 55 56 57 41 54 41 57 48 83 EC 40 48 8B 1D ?? ?? ?? ?? 48 8D A9 90 00 00 00 33 F6";
+	constexpr auto sceneMessagePollSig = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 4C 8B E2 8B F1 E8 ?? ?? ?? ?? 85 C0";
+	constexpr auto goldCamoSig = "0F B6 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC C2 00 00";
+	constexpr auto footstepsSig = "32 C0 48 83 C4 20 5B C3 E8 ?? ?? ?? ?? 84 C0 74 ?? B0 01";
+	constexpr auto infiniteItemsSig = "0F B7 48 14 66 85 C9 7F 03 33 C0 C3 66 2B CA 66 89 48 14";
+	constexpr auto acquireWeaponSig = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 63 F9 8B F2 0F 29 74 24 20 0F 28 F2 83 FF 5E";
+	constexpr auto discoverWeaponSig = "40 53 48 83 EC 20 8B D9 E8 ?? ?? ?? ?? 44 8B C8 83 FB 60 7F ?? 8B C3 99 83 E2 1F";
+	constexpr auto acquisitionNoticeSig = "48 83 3D ?? ?? ?? ?? 00 74 ?? 83 3D ?? ?? ?? ?? 00 75 ?? 45 33 C0 C7 05 ?? ?? ?? ?? 01 00 00 00";
+	constexpr auto pickupMessageSig = "8B 05 ?? ?? ?? ?? 48 8B D1 85 C0 79 04 33 C0 EB 10 FF C0 25 1F 00 00 80";
+	constexpr auto pickupSoundSig = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 40 8B 05 ?? ?? ?? ?? 41 8B F9 0B 05 ?? ?? ?? ??";
+	constexpr auto acquireBulletSig = "48 89 5C 24 08 57 48 83 EC 30 4C 63 D1 33 DB 0F 29 74 24 20 0F 28 F2 8B FA 41 83 FA 43";
+	constexpr auto acquireItemSig = "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 48 63 D9";
+	constexpr auto runGclScriptSig = "48 89 5C 24 08 57 48 83 EC 20 48 8B C2 48 8B D9 48 8B C8 41 8B D0";
+	constexpr auto registerActorSig = "40 53 56 41 54 48 83 EC 20 48 89 7C 24 48 48 8D 41 28 48 8B DA";
+	constexpr auto restoreActorVitalsSig = "40 53 48 83 EC 20 8B 81 18 03 00 00 48 8B D9 8B 91 20 03 00 00";
 	const uintptr_t noReloadSite = FindAob(noReloadSig);
 	const uintptr_t ammoSite = FindAob(ammoSig);
 	const uintptr_t camoEnemySite = FindAob(camoEnemySig);
 	const uintptr_t overdriveSite = FindAob(overdriveSig);
-	const uintptr_t healthSite = FindAob("66 41 89 89 ?? ?? ?? ?? F6 87 04 02 00 00 04 75 ?? 48 8B 07");
-	const uintptr_t beautySite = FindAob("89 85 1C 03 00 00 01 9F ?? ?? ?? ?? 8B 95 1C 03 00 00");
-	const uintptr_t targetFpsSite = FindAob("40 55 48 8B EC 48 83 EC 50 8B 05 ?? ?? ?? ?? 83 F8 FF 0F 85 ?? ?? ?? ?? E8 ?? ?? ?? ?? 3D 80 00 00 00");
-	const uintptr_t demoUpdateSite = FindAob("48 89 5C 24 20 55 56 57 41 54 41 57 48 83 EC 40 48 8B 1D ?? ?? ?? ?? 48 8D A9 90 00 00 00 33 F6");
-	const uintptr_t sceneMessagePollSite = FindAob("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 4C 8B E2 8B F1 E8 ?? ?? ?? ?? 85 C0");
-	const uintptr_t goldCamoGetter = FindAob("0F B6 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC C2 00 00");
+	const uintptr_t healthSite = FindAob(healthSig);
+	const uintptr_t beautySite = FindAob(beautySig);
+	const uintptr_t targetFpsSite = FindAob(targetFpsSig);
+	const uintptr_t demoUpdateSite = FindAob(demoUpdateSig);
+	const uintptr_t sceneMessagePollSite = FindAob(sceneMessagePollSig);
+	const uintptr_t goldCamoGetter = FindAob(goldCamoSig);
 	if (!noReloadSite || !ammoSite || !camoEnemySite || !overdriveSite || !healthSite || !beautySite || !targetFpsSite || !demoUpdateSite || !sceneMessagePollSite || !goldCamoGetter)
 		return false;
 	goldCamoFlag = ReassembleRelativeTarget(goldCamoGetter, 3, 7);
@@ -2405,26 +2439,26 @@ bool get_present_pointer()
 
 	struct HookSpec { const char* name; const char* signature; size_t offset; size_t length; void* detour; uintptr_t* jumpBack; };
 	const HookSpec hooks[] = {
-		{ "Invulnerable", "48 8B C4 55 53 56 57 48 8D 68 A1 48 81 EC D8 00 00 00", 0, 18, (void*)Invulnerable, &JumpBack0 },
-		{ "Infinite Health", "66 41 89 89 ?? ?? ?? ?? F6 87 04 02 00 00 04 75 ?? 48 8B 07", 0, 15, (void*)InfiniteHealth, &JumpBack1 },
-		{ "Enemy State", "8B 87 24 03 00 00 F7 D8 48 63 C8 48 C1 F9 3F 48 83 C1 01 74 ?? 83 4F 68 10", 0, 15, (void*)EnemyState, &JumpBack14 },
+		{ "Invulnerable", invulnerableSig, 0, 18, (void*)Invulnerable, &JumpBack0 },
+		{ "Infinite Health", healthSig, 0, 15, (void*)InfiniteHealth, &JumpBack1 },
+		{ "Enemy State", enemyStateSig, 0, 15, (void*)EnemyState, &JumpBack14 },
 		{ "No Reload", noReloadSig, 0, 20, (void*)NoReload, &JumpBack3 },
 		{ "Infinite Ammo Firearms", ammoSig, 0, 18, (void*)InfiniteAmmoF, &JumpBack4 },
-		{ "Infinite Ammo Throwables", "48 85 C9 66 41 0F 45 80 A0 00 00 00 66 41 89 80 A0 00 00 00", 3, 17, (void*)InfiniteAmmoT, &JumpBack16 },
-		{ "Infinite Suppressors", "66 FF 48 30 48 8D 14 49 66 FF 8C D7 A0 00 00 00", 0, 16, (void*)InfiniteSuppressors, &JumpBack8 },
+		{ "Infinite Ammo Throwables", throwableAmmoSig, 3, 17, (void*)InfiniteAmmoT, &JumpBack16 },
+		{ "Infinite Suppressors", suppressorsSig, 0, 16, (void*)InfiniteSuppressors, &JumpBack8 },
 		{ "Stealth Camo Enemy", camoEnemySig, 0, 6, (void*)StealthCamo, &JumpBack5 },
 		{ "Stealth Camo HUD", camoHudSig, 0, 5, (void*)StealthCamoHud, &JumpBack19 },
 		{ "Stealth Overdrive", overdriveSig, 0, 14, (void*)StealthOverdrive, &JumpBack17 },
-		{ "Stealth Ghost", "40 55 56 57 41 56 48 83 EC 68 45 33 F6", 0, 16, (void*)StealthGhost, &JumpBack18 },
-		{ "No Alerts", "48 89 4C 24 08 53 48 81 EC 90 00 00 00", 0, 16, (void*)NoAlerts, &JumpBack2 },
-		{ "View Angles", "4C 8D 46 40 48 8B D6 49 8B C8 E8 ?? ?? ?? ?? 4C 8D 8E 00 01 00 00", 0, 7, (void*)ViewAngles, &JumpBack6 },
-		{ "Player Coordinates", "F3 0F 11 53 18 48 8B 93 98 01 00 00 48 85 D2", 0, 15, (void*)PlayerCoords, &JumpBack7 },
-		{ "Octopus Raven Psyche", "48 C1 F9 3F 23 C8 03 CA 41 89 88 1C 03 00 00", 0, 15, (void*)oht_OctRav, &JumpBack9 },
-		{ "Wolf Psyche", "23 C1 48 8B CF 89 83 1C 03 00 00 8D 42 01 89 83 28 04 00 00 E8 ?? ?? ?? ?? 84 C0", 0, 14, (void*)oht_CWolf, &JumpBack10 },
-		{ "Vamp Psyche", "48 C1 F9 3F 23 C8 89 8B 24 03 00 00 8B D1", 0, 14, (void*)oht_Vamp, &JumpBack11 },
-		{ "Gekko Tranq", "66 89 97 40 03 00 00 0F B7 87 42 03 00 00", 0, 14, (void*)oht_Gekkos, &JumpBack12 },
-		{ "Beauty Psyche", "89 85 1C 03 00 00 01 9F ?? ?? ?? ?? 8B 95 1C 03 00 00", 0, 18, (void*)oht_Beautys, &JumpBack13 },
-		{ "Enemy Psyche", "8B 83 24 03 00 00 F7 D8 48 63 C8 48 C1 F9 3F 48 83 C1 01 0F 85 ?? ?? ?? ?? 8B 83 1C 03 00 00 F7 D8 48 63 C8 48 C1 F9 3F 48 83 C1 01 0F 85 ?? ?? ?? ?? 0F BF 93 C0 00 00 00 41 BE 10 27 00 00", 0, 15, (void*)oht_Enemy, &JumpBack15 }
+		{ "Stealth Ghost", ghostSig, 0, 16, (void*)StealthGhost, &JumpBack18 },
+		{ "No Alerts", noAlertsSig, 0, 16, (void*)NoAlerts, &JumpBack2 },
+		{ "View Angles", viewAnglesSig, 0, 7, (void*)ViewAngles, &JumpBack6 },
+		{ "Player Coordinates", playerCoordsSig, 0, 15, (void*)PlayerCoords, &JumpBack7 },
+		{ "Octopus Raven Psyche", octopusRavenSig, 0, 15, (void*)oht_OctRav, &JumpBack9 },
+		{ "Wolf Psyche", wolfSig, 0, 14, (void*)oht_CWolf, &JumpBack10 },
+		{ "Vamp Psyche", vampSig, 0, 14, (void*)oht_Vamp, &JumpBack11 },
+		{ "Gekko Tranq", gekkoSig, 0, 14, (void*)oht_Gekkos, &JumpBack12 },
+		{ "Beauty Psyche", beautySig, 0, 18, (void*)oht_Beautys, &JumpBack13 },
+		{ "Enemy Psyche", enemyPsycheSig, 0, 15, (void*)oht_Enemy, &JumpBack15 }
 	};
 	for (const auto& hook : hooks)
 	{
@@ -2436,17 +2470,17 @@ bool get_present_pointer()
 		}
 	}
 
-	if (!CaptureCodePatch("32 C0 48 83 C4 20 5B C3 E8 ?? ?? ?? ?? 84 C0 74 ?? B0 01", 8, 5, footstepPatch) ||
-		!CaptureCodePatch("0F B7 48 14 66 85 C9 7F 03 33 C0 C3 66 2B CA 66 89 48 14", 15, 4, infiniteItemsPatch))
+	if (!CaptureCodePatch(footstepsSig, 8, 5, footstepPatch) ||
+		!CaptureCodePatch(infiniteItemsSig, 15, 4, infiniteItemsPatch))
 		return false;
 
-	Acquire_Weapon = reinterpret_cast<_Acquire_Weapon>(FindAob("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 63 F9 8B F2 0F 29 74 24 20 0F 28 F2 83 FF 5E"));
-	Mark_Weapon_Discovered = reinterpret_cast<_Mark_Weapon_Discovered>(FindAob("40 53 48 83 EC 20 8B D9 E8 ?? ?? ?? ?? 44 8B C8 83 FB 60 7F ?? 8B C3 99 83 E2 1F"));
-	Queue_Acquisition_Notification = reinterpret_cast<_Queue_Acquisition_Notification>(FindAob("48 83 3D ?? ?? ?? ?? 00 74 ?? 83 3D ?? ?? ?? ?? 00 75 ?? 45 33 C0 C7 05 ?? ?? ?? ?? 01 00 00 00"));
-	Queue_Pickup_Message = reinterpret_cast<_Queue_Pickup_Message>(FindAob("8B 05 ?? ?? ?? ?? 48 8B D1 85 C0 79 04 33 C0 EB 10 FF C0 25 1F 00 00 80"));
-	Play_Pickup_Sound = reinterpret_cast<_Play_Pickup_Sound>(FindAob("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 40 8B 05 ?? ?? ?? ?? 41 8B F9 0B 05 ?? ?? ?? ??"));
-	Acquire_Bullet = reinterpret_cast<_Acquire_Bullet>(FindAob("48 89 5C 24 08 57 48 83 EC 30 4C 63 D1 33 DB 0F 29 74 24 20 0F 28 F2 8B FA 41 83 FA 43"));
-	Acquire_Item = reinterpret_cast<_Acquire_Item>(FindAob("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 48 63 D9"));
+	Acquire_Weapon = reinterpret_cast<_Acquire_Weapon>(FindAob(acquireWeaponSig));
+	Mark_Weapon_Discovered = reinterpret_cast<_Mark_Weapon_Discovered>(FindAob(discoverWeaponSig));
+	Queue_Acquisition_Notification = reinterpret_cast<_Queue_Acquisition_Notification>(FindAob(acquisitionNoticeSig));
+	Queue_Pickup_Message = reinterpret_cast<_Queue_Pickup_Message>(FindAob(pickupMessageSig));
+	Play_Pickup_Sound = reinterpret_cast<_Play_Pickup_Sound>(FindAob(pickupSoundSig));
+	Acquire_Bullet = reinterpret_cast<_Acquire_Bullet>(FindAob(acquireBulletSig));
+	Acquire_Item = reinterpret_cast<_Acquire_Item>(FindAob(acquireItemSig));
 	if (!Acquire_Weapon || !Mark_Weapon_Discovered || !Queue_Acquisition_Notification ||
 		!Queue_Pickup_Message || !Play_Pickup_Sound || !Acquire_Bullet || !Acquire_Item)
 		return false;
@@ -2466,9 +2500,9 @@ bool get_present_pointer()
 	int32_t itemArrayOffset{};
 	std::memcpy(&itemArrayOffset, reinterpret_cast<const void*>(itemSite + 0x31), sizeof(itemArrayOffset));
 	itemArrayBase = ReassembleRelativeTarget(itemSite + 0x23, 3, 7) + itemArrayOffset;
-	runGclScriptAddress = FindAob("48 89 5C 24 08 57 48 83 EC 20 48 8B C2 48 8B D9 48 8B C8 41 8B D0");
-	registerActorAddress = FindAob("40 53 56 41 54 48 83 EC 20 48 89 7C 24 48 48 8D 41 28 48 8B DA");
-	restoreActorVitalsAddress = FindAob("40 53 48 83 EC 20 8B 81 18 03 00 00 48 8B D9 8B 91 20 03 00 00");
+	runGclScriptAddress = FindAob(runGclScriptSig);
+	registerActorAddress = FindAob(registerActorSig);
+	restoreActorVitalsAddress = FindAob(restoreActorVitalsSig);
 	if (!runGclScriptAddress || !registerActorAddress || !restoreActorVitalsAddress)
 		return false;
 
