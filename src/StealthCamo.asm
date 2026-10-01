@@ -5,19 +5,17 @@ ALIGN 16
 
 EXTERN JumpBack5 : QWORD
 EXTERN stealthCamo_Flag : BYTE
-EXTERN stealthCamoDefaultBits : QWORD
 
 StealthCamo PROC
+  and dword ptr [rdx],eax
+  mov r8d,[r9]
   cmp byte ptr [stealthCamo_Flag],0
   je originalcode
-  cmp ecx,0A9h
+  cmp word ptr [rdx+1Eh],3F80h
   jne originalcode
-  mov eax,200h
-  ret
+  or dword ptr [rdx],200h
 
 originalcode:
-  mov rax,[stealthCamoDefaultBits]
-  mov eax,[rax]
   jmp [JumpBack5]
 StealthCamo ENDP
 END

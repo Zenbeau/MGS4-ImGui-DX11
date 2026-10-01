@@ -100,9 +100,6 @@
     <MASM Include="src\StealthCamo.asm">
       <Filter>Source Files</Filter>
     </MASM>
-    <MASM Include="src\StealthCamoHud.asm">
-      <Filter>Source Files</Filter>
-    </MASM>
     <MASM Include="src\NoReload.asm">
       <Filter>Source Files</Filter>
     </MASM>

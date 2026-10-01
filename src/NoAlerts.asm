@@ -4,11 +4,10 @@
 ALIGN 16
 
 EXTERN JumpBack2 : QWORD
-EXTERN stealthCamo_Flag : BYTE
+EXTERN NoAlerts_Flag : BYTE
 
 NoAlerts PROC
-newmem:
-  cmp byte ptr [stealthCamo_Flag],0
+  cmp byte ptr [NoAlerts_Flag],0
   je originalcode
   ret
 

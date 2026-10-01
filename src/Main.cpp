@@ -1,4 +1,5 @@
 #define WIN32_LEAN_AND_MEAN
+#include "TrainerLog.h"
 #include "../ext/MinHook/MinHook.h"
 #if _WIN64 
 #pragma comment(lib, "../ext/MinHook/libMinHook.x64.lib")
@@ -136,8 +137,6 @@ static ImGuiTextFilter masterFilter;
 // Stealth Camo
 bool stealthCamo_Flag{};
 uintptr_t JumpBack5{};
-uintptr_t JumpBack19{};
-uintptr_t stealthCamoDefaultBits{};
 // Stealth (Overdrive)
 bool Stealth_Overdrive_Flag{ false };
 uintptr_t JumpBack17{};
@@ -146,6 +145,7 @@ uintptr_t callback1{};
 bool Stealth_Ghost_Flag{ false };
 uintptr_t JumpBack18{};
 // No Alerts
+bool NoAlerts_Flag{ false };
 uintptr_t JumpBack2{};
 
 // Player Movement Speed
@@ -271,14 +271,15 @@ uintptr_t ReassembleRelativeTarget(uintptr_t instruction, size_t displacementOff
 bool InstallAobHook(const char* pattern, size_t offset, size_t length, void* detour, uintptr_t& jumpBack,
 	uintptr_t* matchedSite = nullptr)
 {
-	const uintptr_t match = FindAob(pattern);
+	const uintptr_t match = TRAINER_LOG_BOOL("Signature lookup pattern", FindAob(pattern));
+	TrainerLog::Write("Lookup match: %s", match ? "found" : "missing/ambiguous");
 	if (!match)
 		return false;
 	const uintptr_t site = match + offset;
 	if (matchedSite)
 		*matchedSite = site;
 	const auto original = ReadMem(site, length);
-	if (MH_CreateHook(reinterpret_cast<void*>(site), detour, nullptr) != MH_OK)
+	if (TRAINER_LOG_STATUS("MH_CreateHook detour", MH_CreateHook(reinterpret_cast<void*>(site), detour, nullptr)) != MH_OK)
 		return false;
 	jumpBack = site + original.size();
 	return true;
@@ -286,7 +287,8 @@ bool InstallAobHook(const char* pattern, size_t offset, size_t length, void* det
 
 bool CaptureCodePatch(const char* pattern, size_t offset, size_t length, CodePatch& patch)
 {
-	const uintptr_t match = FindAob(pattern);
+	const uintptr_t match = TRAINER_LOG_BOOL("Signature lookup pattern", FindAob(pattern));
+	TrainerLog::Write("Lookup match: %s", match ? "found" : "missing/ambiguous");
 	if (!match)
 		return false;
 	patch.address = reinterpret_cast<BYTE*>(match + offset);
@@ -299,12 +301,12 @@ void ToggleCodePatch(const CodePatch& patch, bool enabled, const BYTE* replaceme
 	if (!patch.address || patch.original.empty())
 		return;
 	DWORD oldProtection{};
-	if (!VirtualProtect(patch.address, patch.original.size(), PAGE_EXECUTE_READWRITE, &oldProtection))
+	if (!TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(patch.address, patch.original.size(), PAGE_EXECUTE_READWRITE, &oldProtection)))
 		return;
 	std::memcpy(patch.address, enabled ? replacement : patch.original.data(), patch.original.size());
 	FlushInstructionCache(GetCurrentProcess(), patch.address, patch.original.size());
 	DWORD unused{};
-	VirtualProtect(patch.address, patch.original.size(), oldProtection, &unused);
+	TRAINER_LOG_WIN32("VirtualProtect", VirtualProtect(patch.address, patch.original.size(), oldProtection, &unused));
 }
 
 void SetSilentFootsteps(bool enabled)
@@ -2335,6 +2337,7 @@ void deactivate_All()
 	stealthCamo_Flag = false;
 	Stealth_Overdrive_Flag = false;
 	Stealth_Ghost_Flag = false;
+	NoAlerts_Flag = false;
 	speed1_Flag = false;
 	items_Flag = false;
 	toggle0 = false;
@@ -2364,8 +2367,7 @@ bool get_present_pointer()
 	// Hook signatures.
 	constexpr auto noReloadSig = "66 89 4B 30 45 85 D2 0F 8E ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 45 33 C9";
 	constexpr auto ammoSig = "66 41 89 80 A0 00 00 00 40 84 73 2C 0F 84 ?? ?? ?? ??";
-	constexpr auto camoEnemySig = "8B 05 ?? ?? ?? ?? BA 01 00 00 00 FF C0 4C 63 C0";
-	constexpr auto camoHudSig = "44 8B CA 85 D2 74 ?? 48 83 C1 F8 90 41 8B D1 45 8B C1 48 C1 EA 05 41 83 E0 1F 41 8B 14 92 44 0F A3 C2 72 ??";
+	constexpr auto camoFlagsSig = "21 02 45 8B 01 44 89 44 24 10 45 85 C0 75 ?? 33 C0 C3";
 	constexpr auto overdriveSig = "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 84 C0 0F 84 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ??";
 	constexpr auto invulnerableSig = "48 8B C4 55 53 56 57 48 8D 68 A1 48 81 EC D8 00 00 00";
 	constexpr auto healthSig = "66 41 89 89 ?? ?? ?? ?? F6 87 04 02 00 00 04 75 ?? 48 8B 07";
@@ -2400,31 +2402,39 @@ bool get_present_pointer()
 	constexpr auto runGclScriptSig = "48 89 5C 24 08 57 48 83 EC 20 48 8B C2 48 8B D9 48 8B C8 41 8B D0";
 	constexpr auto registerActorSig = "40 53 56 41 54 48 83 EC 20 48 89 7C 24 48 48 8D 41 28 48 8B DA";
 	constexpr auto restoreActorVitalsSig = "40 53 48 83 EC 20 8B 81 18 03 00 00 48 8B D9 8B 91 20 03 00 00";
-	const uintptr_t noReloadSite = FindAob(noReloadSig);
-	const uintptr_t ammoSite = FindAob(ammoSig);
-	const uintptr_t camoEnemySite = FindAob(camoEnemySig);
-	const uintptr_t overdriveSite = FindAob(overdriveSig);
-	const uintptr_t healthSite = FindAob(healthSig);
-	const uintptr_t beautySite = FindAob(beautySig);
-	const uintptr_t targetFpsSite = FindAob(targetFpsSig);
-	const uintptr_t demoUpdateSite = FindAob(demoUpdateSig);
-	const uintptr_t sceneMessagePollSite = FindAob(sceneMessagePollSig);
-	const uintptr_t goldCamoGetter = FindAob(goldCamoSig);
-	if (!noReloadSite || !ammoSite || !camoEnemySite || !overdriveSite || !healthSite || !beautySite || !targetFpsSite || !demoUpdateSite || !sceneMessagePollSite || !goldCamoGetter)
+	const uintptr_t noReloadSite = TRAINER_LOG_BOOL("Signature lookup noReloadSig", FindAob(noReloadSig));
+	TrainerLog::Write("Lookup noReloadSite: %s", noReloadSite ? "found" : "missing/ambiguous");
+	const uintptr_t ammoSite = TRAINER_LOG_BOOL("Signature lookup ammoSig", FindAob(ammoSig));
+	TrainerLog::Write("Lookup ammoSite: %s", ammoSite ? "found" : "missing/ambiguous");
+	const uintptr_t overdriveSite = TRAINER_LOG_BOOL("Signature lookup overdriveSig", FindAob(overdriveSig));
+	TrainerLog::Write("Lookup overdriveSite: %s", overdriveSite ? "found" : "missing/ambiguous");
+	const uintptr_t healthSite = TRAINER_LOG_BOOL("Signature lookup healthSig", FindAob(healthSig));
+	TrainerLog::Write("Lookup healthSite: %s", healthSite ? "found" : "missing/ambiguous");
+	const uintptr_t beautySite = TRAINER_LOG_BOOL("Signature lookup beautySig", FindAob(beautySig));
+	TrainerLog::Write("Lookup beautySite: %s", beautySite ? "found" : "missing/ambiguous");
+	const uintptr_t targetFpsSite = TRAINER_LOG_BOOL("Signature lookup targetFpsSig", FindAob(targetFpsSig));
+	TrainerLog::Write("Lookup targetFpsSite: %s", targetFpsSite ? "found" : "missing/ambiguous");
+	const uintptr_t demoUpdateSite = TRAINER_LOG_BOOL("Signature lookup demoUpdateSig", FindAob(demoUpdateSig));
+	TrainerLog::Write("Lookup demoUpdateSite: %s", demoUpdateSite ? "found" : "missing/ambiguous");
+	const uintptr_t sceneMessagePollSite = TRAINER_LOG_BOOL("Signature lookup sceneMessagePollSig", FindAob(sceneMessagePollSig));
+	TrainerLog::Write("Lookup sceneMessagePollSite: %s", sceneMessagePollSite ? "found" : "missing/ambiguous");
+	const uintptr_t goldCamoGetter = TRAINER_LOG_BOOL("Signature lookup goldCamoSig", FindAob(goldCamoSig));
+	TrainerLog::Write("Lookup goldCamoGetter: %s", goldCamoGetter ? "found" : "missing/ambiguous");
+	if (!noReloadSite || !ammoSite || !overdriveSite || !healthSite || !beautySite || !targetFpsSite || !demoUpdateSite || !sceneMessagePollSite || !goldCamoGetter)
 		return false;
 	goldCamoFlag = ReassembleRelativeTarget(goldCamoGetter, 3, 7);
 	if (std::memcmp(reinterpret_cast<const void*>(demoUpdateSite + 0x20), "\x4C\x8D\x3D", 3) != 0)
 		return false;
 	nativeSceneTick = reinterpret_cast<const volatile int32_t*>(
 		ReassembleRelativeTarget(demoUpdateSite + 0x20, 3, 7) + 0x10);
-	if (MH_CreateHook(reinterpret_cast<void*>(targetFpsSite), &HookTargetFps,
-		reinterpret_cast<void**>(&originalTargetFps)) != MH_OK)
+	if (TRAINER_LOG_STATUS("MH_CreateHook HookTargetFps", MH_CreateHook(reinterpret_cast<void*>(targetFpsSite), &HookTargetFps,
+		reinterpret_cast<void**>(&originalTargetFps))) != MH_OK)
 		return false;
-	if (MH_CreateHook(reinterpret_cast<void*>(demoUpdateSite), &HookDemoUpdate,
-		reinterpret_cast<void**>(&originalDemoUpdate)) != MH_OK)
+	if (TRAINER_LOG_STATUS("MH_CreateHook HookDemoUpdate", MH_CreateHook(reinterpret_cast<void*>(demoUpdateSite), &HookDemoUpdate,
+		reinterpret_cast<void**>(&originalDemoUpdate))) != MH_OK)
 		return false;
-	if (MH_CreateHook(reinterpret_cast<void*>(sceneMessagePollSite), &HookSceneMessagePoll,
-		reinterpret_cast<void**>(&originalSceneMessagePoll)) != MH_OK)
+	if (TRAINER_LOG_STATUS("MH_CreateHook HookSceneMessagePoll", MH_CreateHook(reinterpret_cast<void*>(sceneMessagePollSite), &HookSceneMessagePoll,
+		reinterpret_cast<void**>(&originalSceneMessagePoll))) != MH_OK)
 		return false;
 	int32_t displacement{};
 	std::memcpy(&displacement, reinterpret_cast<const void*>(healthSite + 4), sizeof(displacement));
@@ -2434,7 +2444,6 @@ bool get_present_pointer()
 	conditionaljumpA = ReassembleRelativeTarget(noReloadSite + 7, 2, 6);
 	noReloadData = ReassembleRelativeTarget(noReloadSite + 13, 3, 7);
 	conditionaljumpAmmo = ReassembleRelativeTarget(ammoSite + 12, 2, 6);
-	stealthCamoDefaultBits = ReassembleRelativeTarget(camoEnemySite, 2, 6);
 	callback1 = ReassembleRelativeTarget(overdriveSite + 9, 1, 5);
 
 	struct HookSpec { const char* name; const char* signature; size_t offset; size_t length; void* detour; uintptr_t* jumpBack; };
@@ -2446,8 +2455,7 @@ bool get_present_pointer()
 		{ "Infinite Ammo Firearms", ammoSig, 0, 18, (void*)InfiniteAmmoF, &JumpBack4 },
 		{ "Infinite Ammo Throwables", throwableAmmoSig, 3, 17, (void*)InfiniteAmmoT, &JumpBack16 },
 		{ "Infinite Suppressors", suppressorsSig, 0, 16, (void*)InfiniteSuppressors, &JumpBack8 },
-		{ "Stealth Camo Enemy", camoEnemySig, 0, 6, (void*)StealthCamo, &JumpBack5 },
-		{ "Stealth Camo HUD", camoHudSig, 0, 5, (void*)StealthCamoHud, &JumpBack19 },
+		{ "Stealth Camo", camoFlagsSig, 0, 5, (void*)StealthCamo, &JumpBack5 },
 		{ "Stealth Overdrive", overdriveSig, 0, 14, (void*)StealthOverdrive, &JumpBack17 },
 		{ "Stealth Ghost", ghostSig, 0, 16, (void*)StealthGhost, &JumpBack18 },
 		{ "No Alerts", noAlertsSig, 0, 16, (void*)NoAlerts, &JumpBack2 },
@@ -2464,6 +2472,7 @@ bool get_present_pointer()
 	{
 		if (!InstallAobHook(hook.signature, hook.offset, hook.length, hook.detour, *hook.jumpBack))
 		{
+			TrainerLog::Write("Game hook failed: %s", hook.name);
 			std::string error = std::string("MGS4 hook failed: ") + hook.name;
 			OutputDebugStringA(error.c_str());
 			return false;
@@ -2474,13 +2483,13 @@ bool get_present_pointer()
 		!CaptureCodePatch(infiniteItemsSig, 15, 4, infiniteItemsPatch))
 		return false;
 
-	Acquire_Weapon = reinterpret_cast<_Acquire_Weapon>(FindAob(acquireWeaponSig));
-	Mark_Weapon_Discovered = reinterpret_cast<_Mark_Weapon_Discovered>(FindAob(discoverWeaponSig));
-	Queue_Acquisition_Notification = reinterpret_cast<_Queue_Acquisition_Notification>(FindAob(acquisitionNoticeSig));
-	Queue_Pickup_Message = reinterpret_cast<_Queue_Pickup_Message>(FindAob(pickupMessageSig));
-	Play_Pickup_Sound = reinterpret_cast<_Play_Pickup_Sound>(FindAob(pickupSoundSig));
-	Acquire_Bullet = reinterpret_cast<_Acquire_Bullet>(FindAob(acquireBulletSig));
-	Acquire_Item = reinterpret_cast<_Acquire_Item>(FindAob(acquireItemSig));
+	Acquire_Weapon = reinterpret_cast<_Acquire_Weapon>(TRAINER_LOG_BOOL("Signature lookup acquireWeaponSig", FindAob(acquireWeaponSig)));
+	Mark_Weapon_Discovered = reinterpret_cast<_Mark_Weapon_Discovered>(TRAINER_LOG_BOOL("Signature lookup discoverWeaponSig", FindAob(discoverWeaponSig)));
+	Queue_Acquisition_Notification = reinterpret_cast<_Queue_Acquisition_Notification>(TRAINER_LOG_BOOL("Signature lookup acquisitionNoticeSig", FindAob(acquisitionNoticeSig)));
+	Queue_Pickup_Message = reinterpret_cast<_Queue_Pickup_Message>(TRAINER_LOG_BOOL("Signature lookup pickupMessageSig", FindAob(pickupMessageSig)));
+	Play_Pickup_Sound = reinterpret_cast<_Play_Pickup_Sound>(TRAINER_LOG_BOOL("Signature lookup pickupSoundSig", FindAob(pickupSoundSig)));
+	Acquire_Bullet = reinterpret_cast<_Acquire_Bullet>(TRAINER_LOG_BOOL("Signature lookup acquireBulletSig", FindAob(acquireBulletSig)));
+	Acquire_Item = reinterpret_cast<_Acquire_Item>(TRAINER_LOG_BOOL("Signature lookup acquireItemSig", FindAob(acquireItemSig)));
 	if (!Acquire_Weapon || !Mark_Weapon_Discovered || !Queue_Acquisition_Notification ||
 		!Queue_Pickup_Message || !Play_Pickup_Sound || !Acquire_Bullet || !Acquire_Item)
 		return false;
@@ -2500,9 +2509,9 @@ bool get_present_pointer()
 	int32_t itemArrayOffset{};
 	std::memcpy(&itemArrayOffset, reinterpret_cast<const void*>(itemSite + 0x31), sizeof(itemArrayOffset));
 	itemArrayBase = ReassembleRelativeTarget(itemSite + 0x23, 3, 7) + itemArrayOffset;
-	runGclScriptAddress = FindAob(runGclScriptSig);
-	registerActorAddress = FindAob(registerActorSig);
-	restoreActorVitalsAddress = FindAob(restoreActorVitalsSig);
+	runGclScriptAddress = TRAINER_LOG_BOOL("Signature lookup runGclScriptSig", FindAob(runGclScriptSig));
+	registerActorAddress = TRAINER_LOG_BOOL("Signature lookup registerActorSig", FindAob(registerActorSig));
+	restoreActorVitalsAddress = TRAINER_LOG_BOOL("Signature lookup restoreActorVitalsSig", FindAob(restoreActorVitalsSig));
 	if (!runGclScriptAddress || !registerActorAddress || !restoreActorVitalsAddress)
 		return false;
 
@@ -2515,12 +2524,13 @@ bool get_present_pointer()
 	sd.SampleDesc.Count = 1;
 	sd.Windowed = TRUE;
 	sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+	TrainerLog::Window(sd.OutputWindow, "DX11 discovery window", false);
 
 	IDXGISwapChain* swap_chain;
 	ID3D11Device* device;
 
 	const D3D_FEATURE_LEVEL feature_levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0, };
-	if (D3D11CreateDeviceAndSwapChain(
+	if (TRAINER_LOG_STATUS("D3D11CreateDeviceAndSwapChain", D3D11CreateDeviceAndSwapChain(
 		NULL,
 		D3D_DRIVER_TYPE_HARDWARE,
 		NULL,
@@ -2532,14 +2542,14 @@ bool get_present_pointer()
 		&swap_chain,
 		&device,
 		nullptr,
-		nullptr) == S_OK)
+		nullptr)) == S_OK)
 	{
 		void** p_vtable = *reinterpret_cast<void***>(swap_chain);
 		swap_chain->Release();
 		device->Release();
 		//context->Release();
 		p_present_target = (present)p_vtable[8];
-		return MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
+		return TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(MH_ALL_HOOKS)) == MH_OK;
 	}
 	return false;
 }
@@ -2638,37 +2648,42 @@ ID3D11DeviceContext* p_context = NULL;
 ID3D11RenderTargetView* mainRenderTargetView = NULL;
 static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_interval, UINT flags) 
 {
+    TrainerLog::Callback();
 	if (!init) 
 	{
-		if (SUCCEEDED(p_swap_chain->GetDevice(__uuidof(ID3D11Device), (void**)&p_device)))
+		if (SUCCEEDED(TRAINER_LOG_STATUS("p_swap_chain->GetDevice", p_swap_chain->GetDevice(__uuidof(ID3D11Device), (void**)&p_device))))
 		{
 			p_device->GetImmediateContext(&p_context);
 			DXGI_SWAP_CHAIN_DESC sd;
-			p_swap_chain->GetDesc(&sd);
+			TRAINER_LOG_STATUS("p_swap_chain->GetDesc", p_swap_chain->GetDesc(&sd));
 			window = sd.OutputWindow;
+			TrainerLog::Window(window);
 			ID3D11Texture2D* pBackBuffer;
-			p_swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer);
-			p_device->CreateRenderTargetView(pBackBuffer, NULL, &mainRenderTargetView);
+			TRAINER_LOG_STATUS("p_swap_chain->GetBuffer", p_swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer));
+			TRAINER_LOG_STATUS("p_device->CreateRenderTargetView", p_device->CreateRenderTargetView(pBackBuffer, NULL, &mainRenderTargetView));
 			pBackBuffer->Release();
-			oWndProc = (WNDPROC)SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)WndProc);
+			oWndProc = (WNDPROC)TRAINER_LOG_WIN32("SetWindowLongPtr", SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)WndProc));
 			ImGui::CreateContext();
 			ImGuiIO& io = ImGui::GetIO();
 			fontManager.LoadFont(io);
 			//io.ConfigFlags = ImGuiConfigFlags_NoMouseCursorChange;
 			io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 			io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-			ImGui_ImplWin32_Init(window);
-			ImGui_ImplDX11_Init(p_device, p_context);
+			TRAINER_LOG_BOOL("ImGui_ImplWin32_Init", ImGui_ImplWin32_Init(window));
+			TRAINER_LOG_BOOL("ImGui_ImplDX11_Init", ImGui_ImplDX11_Init(p_device, p_context));
 			init = true;
+			TrainerLog::Write("ImGui renderer initialization completed; window valid=%s.", IsWindow(window) ? "yes" : "no");
+			TrainerLog::Flush();
 		}
 		else
-			return p_present(p_swap_chain, sync_interval, flags);
+			return TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
 	}
 
 	// Hotkeys //
 	if (GetAsyncKeyState(VK_INSERT) & 0x8000) {
 		if (!insertLast) {
 			show = !show;
+			TrainerLog::Menu(show);
 			insertLast = true;
 		}
 	}
@@ -2705,8 +2720,8 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		// Hotkey: One-Hit Kill
 		/*if (GetAsyncKeyState(VK_NUMPAD2) & 0x8000) {
 			if (!num2Last) {
-				oht_Flag = !oht_Flag;
-				PlayToggleSound(oht_Flag);
+				ohk_Flag = !ohk_Flag;
+				PlayToggleSound(ohk_Flag);
 				num2Last = true;
 			}
 		}
@@ -3106,7 +3121,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						PlayToggleSound(stealthCamo_Flag);
 					}
 					ImGui::SameLine();
-					HelpMarker("machines (like Gekkos, Dwarf Gekkos etc) or shooting your weapon near an enemy can still make the alert chime go off, but it won't trigger an alert phase. regular enemy NPCs won't be able to spot you. This also gives silent footsteps. Do NOT activate while already in an alert phase because it will freeze and restart the timer");
+					HelpMarker("machines (like Gekkos, Dwarf Gekkos etc) or shooting your weapon near an enemy can still trigger an alert phase. regular enemy NPCs won't be able to spot you. This also gives silent footsteps");
 					align_text("Numpad 4", ImGui::GetContentRegionAvail().x);
 
 					if (ImGui::Checkbox("Stealth (Overdrive)", &Stealth_Overdrive_Flag))
@@ -3122,6 +3137,13 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					ImGui::SameLine();
 					HelpMarker("third Stealth cheat. this is ok, but for a better Stealth cheat, just use Stealth Camo");
+
+					if (ImGui::Checkbox("No Alerts", &NoAlerts_Flag))
+					{
+						PlayToggleSound(NoAlerts_Flag);
+					}
+					ImGui::SameLine();
+					HelpMarker("Do not activate while already in an alert phase because it will freeze and restart the timer");
 
 					ImGui::NewLine();
 					if (ImGui::Button("Deactivate All Cheats"))
@@ -3749,9 +3771,12 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 	p_context->OMSetRenderTargets(1, &mainRenderTargetView, NULL);
 	ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+	TrainerLog::Submitted(show,
+		static_cast<int>(ImGui::GetDrawData()->DisplaySize.x), static_cast<int>(ImGui::GetDrawData()->DisplaySize.y),
+		ImGui::GetDrawData()->TotalVtxCount, ImGui::GetDrawData()->TotalIdxCount);
 
 	UpdateCustomFpsLimit();
-	const auto result = p_present(p_swap_chain, customFpsEnabled ? 0 : sync_interval, flags);
+	const auto result = TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, customFpsEnabled ? 0 : sync_interval, flags));
 	if (Detach_ImGui)
 		Shutdown();
 	return result;
@@ -3760,20 +3785,23 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 DWORD __stdcall EjectThread(LPVOID lpParameter)
 {
 	Sleep(750);
-	FreeLibraryAndExitThread(dll_handle, 0);
+	TrainerLog::Close();
+    FreeLibraryAndExitThread(dll_handle, 0);
 	return 0;
 }
 
 void Shutdown()
 {
+    TrainerLog::Write("Shutdown requested; restoring trainer hooks and rendering state.");
+    TrainerLog::Flush();
 	fontManager.SaveConfiguration();
 	deactivate_All();
 	// Cleanup
-	if (MH_DisableHook(MH_ALL_HOOKS) != MH_OK)
+	if (TRAINER_LOG_STATUS("MH_DisableHook", MH_DisableHook(MH_ALL_HOOKS)) != MH_OK)
 	{
 		return;
 	}
-	if (MH_Uninitialize() != MH_OK)
+	if (TRAINER_LOG_STATUS("MH_Uninitialize", MH_Uninitialize()) != MH_OK)
 	{
 		return;
 	}
@@ -3787,7 +3815,7 @@ void Shutdown()
 	if (mainRenderTargetView) { mainRenderTargetView->Release(); mainRenderTargetView = NULL; }
 	if (p_context) { p_context->Release(); p_context = NULL; }
 	if (p_device) { p_device->Release(); p_device = NULL; }
-	SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)(oWndProc));
+	TRAINER_LOG_WIN32("SetWindowLongPtr", SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)(oWndProc)));
 
 	CreateThread(0, 0, EjectThread, 0, 0, 0);
 }
@@ -3795,53 +3823,57 @@ void Shutdown()
 //"main" loop
 int WINAPI main()
 {
+    TrainerLog::WorkerSession logSession(dll_handle, "DX11");
 	Sleep(3000);
 	customFpsEnabled = fontManager.IsFpsLimitEnabled();
 	fpsLimitInput = committedFpsLimit = fontManager.GetFpsLimit();
 	fpsTargetOverride.store(customFpsEnabled ? committedFpsLimit : -1, std::memory_order_relaxed);
 
-	MH_STATUS status = MH_Initialize();
+	MH_STATUS status = TRAINER_LOG_STATUS("MH_Initialize", MH_Initialize());
 	if (status != MH_OK)
 		return 1;
 	auto fail = []() {
 		deactivate_All();
-		MH_DisableHook(MH_ALL_HOOKS);
-		MH_Uninitialize();
+		TRAINER_LOG_STATUS("MH_DisableHook", MH_DisableHook(MH_ALL_HOOKS));
+		TRAINER_LOG_STATUS("MH_Uninitialize", MH_Uninitialize());
 		return 1;
 	};
 
-	if (!get_present_pointer())
+	if (!TRAINER_LOG_BOOL("get_present_pointer", get_present_pointer()))
 		return fail();
 
-	void* gameAllocatorTarget = reinterpret_cast<void*>(FindAob("48 89 5C 24 18 48 89 6C 24 20 56 57 41 57 48 83 EC 60 45 33 FF 49 8B F0"));
-	void* stageRecordLookupTarget = reinterpret_cast<void*>(FindAob("48 83 EC 28 E8 ?? ?? ?? ?? 48 85 C0 75 05 48 83 C4 28 C3 48 83 C0 14"));
+	void* gameAllocatorTarget = reinterpret_cast<void*>(TRAINER_LOG_BOOL("Supporting signature lookup", FindAob("48 89 5C 24 18 48 89 6C 24 20 56 57 41 57 48 83 EC 60 45 33 FF 49 8B F0")));
+	void* stageRecordLookupTarget = reinterpret_cast<void*>(TRAINER_LOG_BOOL("Supporting signature lookup", FindAob("48 83 EC 28 E8 ?? ?? ?? ?? 48 85 C0 75 05 48 83 C4 28 C3 48 83 C0 14")));
 	if (!gameAllocatorTarget || !stageRecordLookupTarget)
 		return fail();
-	if (MH_CreateHook(gameAllocatorTarget, &HookGameAllocator, reinterpret_cast<void**>(&g_OriginalGameAllocator)) != MH_OK) {
+	if (TRAINER_LOG_STATUS("MH_CreateHook HookGameAllocator", MH_CreateHook(gameAllocatorTarget, &HookGameAllocator, reinterpret_cast<void**>(&g_OriginalGameAllocator))) != MH_OK) {
 		return fail();
 	}
-	if (MH_CreateHook(stageRecordLookupTarget, &HookStageRecordLookup,
-		reinterpret_cast<void**>(&g_OriginalStageRecordLookup)) != MH_OK) {
-		return fail();
-	}
-
-	if (MH_EnableHook(gameAllocatorTarget) != MH_OK) {
-		return fail();
-	}
-	if (MH_EnableHook(stageRecordLookupTarget) != MH_OK) {
+	if (TRAINER_LOG_STATUS("MH_CreateHook HookStageRecordLookup", MH_CreateHook(stageRecordLookupTarget, &HookStageRecordLookup,
+		reinterpret_cast<void**>(&g_OriginalStageRecordLookup))) != MH_OK) {
 		return fail();
 	}
 
-	if (MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present)) != MH_OK) {
+	if (TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(gameAllocatorTarget)) != MH_OK) {
+		return fail();
+	}
+	if (TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(stageRecordLookupTarget)) != MH_OK) {
 		return fail();
 	}
 
-	if (MH_EnableHook(p_present_target) != MH_OK) {
+	if (TRAINER_LOG_STATUS("MH_CreateHook detour_present", MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present))) != MH_OK) {
+		return fail();
+	}
+
+	if (TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(p_present_target)) != MH_OK) {
 		return fail();
 	}
 		
-	while (true)
+	TrainerLog::Ready();
+
+    while (true)
 	{
+        TrainerLog::Heartbeat();
 		if (GetAsyncKeyState(VK_MENU) & 0x8000 && GetAsyncKeyState(VK_END) & 0x8000)
 		{
 			Detach_ImGui = true;

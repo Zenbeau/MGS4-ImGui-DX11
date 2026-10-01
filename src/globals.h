@@ -42,8 +42,6 @@ extern "C"
     // Stealth Camo
     extern bool stealthCamo_Flag;
     extern uintptr_t JumpBack5;
-    extern uintptr_t JumpBack19;
-    extern uintptr_t stealthCamoDefaultBits;
     // Stealth (Overdrive)
     extern bool Stealth_Overdrive_Flag;
     extern uintptr_t JumpBack17;
@@ -52,6 +50,7 @@ extern "C"
     extern bool Stealth_Ghost_Flag;
     extern uintptr_t JumpBack18;
     // No Alerts
+    extern bool NoAlerts_Flag;
     extern uintptr_t JumpBack2;
 
     // Get View Angles
@@ -89,7 +88,6 @@ extern "C"
     void InfiniteAmmoT();
 	void InfiniteSuppressors();
     void StealthCamo();
-    void StealthCamoHud();
     void NoAlerts();
     void ViewAngles();
     void PlayerCoords();
