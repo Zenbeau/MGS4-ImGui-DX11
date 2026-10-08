@@ -197,28 +197,28 @@
     <ClInclude Include="ext\MinHook\MinHook.h" />
   </ItemGroup>
   <ItemGroup>
-    <MASM Include="src\StealthGhost.asm" />
-    <MASM Include="src\StealthOverdrive.asm" />
-    <MASM Include="src\EnemyState.asm" />
-    <MASM Include="src\InfiniteAmmoFirearms.asm" />
-    <MASM Include="src\InfiniteAmmoThrowables.asm" />
-    <MASM Include="src\InfiniteHealth.asm" />
-    <MASM Include="src\InfiniteSuppressors.asm" />
-    <MASM Include="src\NoAlerts.asm" />
-    <MASM Include="src\NoReload.asm" />
-    <MASM Include="src\oht_Beautys.asm" />
-    <MASM Include="src\oht_CWolf.asm" />
-    <MASM Include="src\oht_Enemy.asm" />
-    <MASM Include="src\oht_Gekkos.asm" />
-    <MASM Include="src\oht_OctRav.asm" />
-    <MASM Include="src\oht_Vamp.asm" />
-    <MASM Include="src\PlayerCoords.asm" />
-    <MASM Include="src\Invulnerable.asm">
+    <MASM Include="src\asm\StealthGhost.asm" />
+    <MASM Include="src\asm\StealthOverdrive.asm" />
+    <MASM Include="src\asm\EnemyState.asm" />
+    <MASM Include="src\asm\InfiniteAmmoFirearms.asm" />
+    <MASM Include="src\asm\InfiniteAmmoThrowables.asm" />
+    <MASM Include="src\asm\InfiniteHealth.asm" />
+    <MASM Include="src\asm\InfiniteSuppressors.asm" />
+    <MASM Include="src\asm\NoAlerts.asm" />
+    <MASM Include="src\asm\NoReload.asm" />
+    <MASM Include="src\asm\oht_Beautys.asm" />
+    <MASM Include="src\asm\oht_CWolf.asm" />
+    <MASM Include="src\asm\oht_Enemy.asm" />
+    <MASM Include="src\asm\oht_Gekkos.asm" />
+    <MASM Include="src\asm\oht_OctRav.asm" />
+    <MASM Include="src\asm\oht_Vamp.asm" />
+    <MASM Include="src\asm\PlayerCoords.asm" />
+    <MASM Include="src\asm\Invulnerable.asm">
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">false</ExcludedFromBuild>
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release|x64'">false</ExcludedFromBuild>
     </MASM>
-    <MASM Include="src\StealthCamo.asm" />
-    <MASM Include="src\ViewAngles.asm" />
+    <MASM Include="src\asm\StealthCamo.asm" />
+    <MASM Include="src\asm\ViewAngles.asm" />
   </ItemGroup>
   <ItemGroup>
     <Media Include="ext\assets\cheat_off.wav" />
@@ -227,8 +227,20 @@
   <ItemGroup>
     <ResourceCompile Include="MGS4-ImGui-DX11.rc" />
   </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\TrainerNavigation.h" />
+    <ClInclude Include="src\TrainerInputCapture.h" />
+  </ItemGroup>
+  <PropertyGroup>
+    <OutDir>$(ProjectDir)build\</OutDir>
+    <IntDir>$(ProjectDir)build\intermediates\</IntDir>
+  </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
     <Import Project="$(VCTargetsPath)\BuildCustomizations\masm.targets" />
   </ImportGroup>
+  <!-- Keep the DLL and refresh a same-name ASI after every successful build. -->
+  <Target Name="CopyTrainerAsi" AfterTargets="Build" Condition="'$(ConfigurationType)' == 'DynamicLibrary' and '$(TargetExt)' == '.dll'">
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(TargetDir)$(TargetName).asi" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include "TrainerLog.h"
+#include "TrainerNavigation.h"
 #include "../ext/MinHook/MinHook.h"
 #if _WIN64 
 #pragma comment(lib, "../ext/MinHook/libMinHook.x64.lib")
@@ -43,6 +44,8 @@ bool show = false; // used to toggle menu
 
 // Custom FPS limit. Keep the edit buffer separate until Enter is pressed.
 bool customFpsEnabled = false;
+// Fixed at startup, before installing hooks. ASI mods are loaded for the session.
+bool mgsFpsUnlockLoaded = false;
 int fpsLimitInput = 60;
 int committedFpsLimit = 60;
 std::atomic<int> fpsTargetOverride{ -1 }; // -1 uses the game's original target
@@ -2278,7 +2281,7 @@ void UpdateCustomFpsLimit()
 	LARGE_INTEGER now{};
 	QueryPerformanceCounter(&now);
 
-	if (customFpsEnabled && committedFpsLimit > 0)
+	if (!mgsFpsUnlockLoaded && customFpsEnabled && committedFpsLimit > 0)
 	{
 		const LONGLONG frameTicks = frequency.QuadPart / committedFpsLimit;
 		if (lastFpsPacedCounter != 0 && frameTicks > 0)
@@ -2412,30 +2415,37 @@ bool get_present_pointer()
 	TrainerLog::Write("Lookup healthSite: %s", healthSite ? "found" : "missing/ambiguous");
 	const uintptr_t beautySite = TRAINER_LOG_BOOL("Signature lookup beautySig", FindAob(beautySig));
 	TrainerLog::Write("Lookup beautySite: %s", beautySite ? "found" : "missing/ambiguous");
-	const uintptr_t targetFpsSite = TRAINER_LOG_BOOL("Signature lookup targetFpsSig", FindAob(targetFpsSig));
-	TrainerLog::Write("Lookup targetFpsSite: %s", targetFpsSite ? "found" : "missing/ambiguous");
-	const uintptr_t demoUpdateSite = TRAINER_LOG_BOOL("Signature lookup demoUpdateSig", FindAob(demoUpdateSig));
-	TrainerLog::Write("Lookup demoUpdateSite: %s", demoUpdateSite ? "found" : "missing/ambiguous");
-	const uintptr_t sceneMessagePollSite = TRAINER_LOG_BOOL("Signature lookup sceneMessagePollSig", FindAob(sceneMessagePollSig));
-	TrainerLog::Write("Lookup sceneMessagePollSite: %s", sceneMessagePollSite ? "found" : "missing/ambiguous");
 	const uintptr_t goldCamoGetter = TRAINER_LOG_BOOL("Signature lookup goldCamoSig", FindAob(goldCamoSig));
 	TrainerLog::Write("Lookup goldCamoGetter: %s", goldCamoGetter ? "found" : "missing/ambiguous");
-	if (!noReloadSite || !ammoSite || !overdriveSite || !healthSite || !beautySite || !targetFpsSite || !demoUpdateSite || !sceneMessagePollSite || !goldCamoGetter)
+	if (!noReloadSite || !ammoSite || !overdriveSite || !healthSite || !beautySite || !goldCamoGetter)
 		return false;
 	goldCamoFlag = ReassembleRelativeTarget(goldCamoGetter, 3, 7);
-	if (std::memcmp(reinterpret_cast<const void*>(demoUpdateSite + 0x20), "\x4C\x8D\x3D", 3) != 0)
-		return false;
-	nativeSceneTick = reinterpret_cast<const volatile int32_t*>(
-		ReassembleRelativeTarget(demoUpdateSite + 0x20, 3, 7) + 0x10);
-	if (TRAINER_LOG_STATUS("MH_CreateHook HookTargetFps", MH_CreateHook(reinterpret_cast<void*>(targetFpsSite), &HookTargetFps,
-		reinterpret_cast<void**>(&originalTargetFps))) != MH_OK)
-		return false;
-	if (TRAINER_LOG_STATUS("MH_CreateHook HookDemoUpdate", MH_CreateHook(reinterpret_cast<void*>(demoUpdateSite), &HookDemoUpdate,
-		reinterpret_cast<void**>(&originalDemoUpdate))) != MH_OK)
-		return false;
-	if (TRAINER_LOG_STATUS("MH_CreateHook HookSceneMessagePoll", MH_CreateHook(reinterpret_cast<void*>(sceneMessagePollSite), &HookSceneMessagePoll,
-		reinterpret_cast<void**>(&originalSceneMessagePoll))) != MH_OK)
-		return false;
+	// MGSFPSUnlock owns these shared game functions when present. Skip the
+	// scans too: its detours may already have replaced the signature bytes.
+	if (!mgsFpsUnlockLoaded)
+	{
+		const uintptr_t targetFpsSite = TRAINER_LOG_BOOL("Signature lookup targetFpsSig", FindAob(targetFpsSig));
+		TrainerLog::Write("Lookup targetFpsSite: %s", targetFpsSite ? "found" : "missing/ambiguous");
+		const uintptr_t demoUpdateSite = TRAINER_LOG_BOOL("Signature lookup demoUpdateSig", FindAob(demoUpdateSig));
+		TrainerLog::Write("Lookup demoUpdateSite: %s", demoUpdateSite ? "found" : "missing/ambiguous");
+		const uintptr_t sceneMessagePollSite = TRAINER_LOG_BOOL("Signature lookup sceneMessagePollSig", FindAob(sceneMessagePollSig));
+		TrainerLog::Write("Lookup sceneMessagePollSite: %s", sceneMessagePollSite ? "found" : "missing/ambiguous");
+		if (!targetFpsSite || !demoUpdateSite || !sceneMessagePollSite)
+			return false;
+		if (std::memcmp(reinterpret_cast<const void*>(demoUpdateSite + 0x20), "\x4C\x8D\x3D", 3) != 0)
+			return false;
+		nativeSceneTick = reinterpret_cast<const volatile int32_t*>(
+			ReassembleRelativeTarget(demoUpdateSite + 0x20, 3, 7) + 0x10);
+		if (TRAINER_LOG_STATUS("MH_CreateHook HookTargetFps", MH_CreateHook(reinterpret_cast<void*>(targetFpsSite), &HookTargetFps,
+			reinterpret_cast<void**>(&originalTargetFps))) != MH_OK)
+			return false;
+		if (TRAINER_LOG_STATUS("MH_CreateHook HookDemoUpdate", MH_CreateHook(reinterpret_cast<void*>(demoUpdateSite), &HookDemoUpdate,
+			reinterpret_cast<void**>(&originalDemoUpdate))) != MH_OK)
+			return false;
+		if (TRAINER_LOG_STATUS("MH_CreateHook HookSceneMessagePoll", MH_CreateHook(reinterpret_cast<void*>(sceneMessagePollSite), &HookSceneMessagePoll,
+			reinterpret_cast<void**>(&originalSceneMessagePoll))) != MH_OK)
+			return false;
+	}
 	int32_t displacement{};
 	std::memcpy(&displacement, reinterpret_cast<const void*>(healthSite + 4), sizeof(displacement));
 	playerHealthOffset = displacement;
@@ -2915,9 +2925,16 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	fontManager.UpdateFont(io);
 
 	ImGui_ImplDX11_NewFrame();
+	TrainerNavigation::Configure(show, window);
 	ImGui_ImplWin32_NewFrame();
 
 	ImGui::NewFrame();
+	if (TrainerNavigation::ShouldToggleMenu(window))
+	{
+	    show = !show;
+	    TrainerLog::Menu(show);
+	}
+	TrainerInputCapture::Update(show, window);
 
 	ImGui::GetIO().MouseDrawCursor = show;
 	if (show)
@@ -3718,6 +3735,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 				if (ImGui::BeginTabItem("Misc"))
 				{
+					ImGui::BeginDisabled(mgsFpsUnlockLoaded);
 					if (ImGui::Checkbox("Custom FPS Limit", &customFpsEnabled))
 					{
 						fpsTargetOverride.store(customFpsEnabled ? committedFpsLimit : -1, std::memory_order_relaxed);
@@ -3727,7 +3745,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					ImGui::SameLine();
 					HelpMarker("Enter a whole-number FPS limit, then press Enter to apply it. A value of 0 unlocks the frame rate.");
-					if (customFpsEnabled)
+					if (customFpsEnabled || mgsFpsUnlockLoaded)
 					{
 						ImGui::SetNextItemWidth(180.0f * scale);
 						if (ImGui::InputInt("FPS Limit", &fpsLimitInput, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue))
@@ -3740,6 +3758,12 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 						}
 
+					}
+					ImGui::EndDisabled();
+					if (mgsFpsUnlockLoaded)
+						ImGui::TextWrapped("FPS controlled by MGSFPSUnlock. Set your frame rate in MGSFPSUnlock.ini. If you want to use my menu's FPS limiter, you'll need to remove MGSFPSUnlock.asi from game directory because they conflict with each other");
+					if (customFpsEnabled || mgsFpsUnlockLoaded)
+					{
 						if (measuredGameFps > 0.0f)
 							ImGui::Text("Current Game FPS: %.1f", measuredGameFps);
 						else
@@ -3776,7 +3800,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		ImGui::GetDrawData()->TotalVtxCount, ImGui::GetDrawData()->TotalIdxCount);
 
 	UpdateCustomFpsLimit();
-	const auto result = TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, customFpsEnabled ? 0 : sync_interval, flags));
+	const auto result = TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, (!mgsFpsUnlockLoaded && customFpsEnabled) ? 0 : sync_interval, flags));
 	if (Detach_ImGui)
 		Shutdown();
 	return result;
@@ -3801,6 +3825,7 @@ void Shutdown()
 	{
 		return;
 	}
+	TrainerInputCapture::Shutdown();
 	if (TRAINER_LOG_STATUS("MH_Uninitialize", MH_Uninitialize()) != MH_OK)
 	{
 		return;
@@ -3825,7 +3850,10 @@ int WINAPI main()
 {
     TrainerLog::WorkerSession logSession(dll_handle, "DX11");
 	Sleep(3000);
-	customFpsEnabled = fontManager.IsFpsLimitEnabled();
+	mgsFpsUnlockLoaded = GetModuleHandleW(L"MGSFPSUnlock.asi") != nullptr;
+	TrainerLog::Write("MGSFPSUnlock compatibility mode: %s", mgsFpsUnlockLoaded ? "enabled; skipping trainer FPS hooks and limiter" : "disabled; trainer FPS feature available");
+	// Preserve the saved preference; compatibility only disables this session.
+	customFpsEnabled = !mgsFpsUnlockLoaded && fontManager.IsFpsLimitEnabled();
 	fpsLimitInput = committedFpsLimit = fontManager.GetFpsLimit();
 	fpsTargetOverride.store(customFpsEnabled ? committedFpsLimit : -1, std::memory_order_relaxed);
 
@@ -3835,6 +3863,7 @@ int WINAPI main()
 	auto fail = []() {
 		deactivate_All();
 		TRAINER_LOG_STATUS("MH_DisableHook", MH_DisableHook(MH_ALL_HOOKS));
+		TrainerInputCapture::Shutdown();
 		TRAINER_LOG_STATUS("MH_Uninitialize", MH_Uninitialize());
 		return 1;
 	};
