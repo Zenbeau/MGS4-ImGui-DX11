@@ -1,3 +1,6 @@
+#include "TrainerRenderGate.h"
+#define TRAINER_MENU_INPUT_IMPLEMENTATION
+#include "TrainerMenuInput.h"
 #define WIN32_LEAN_AND_MEAN
 #include "TrainerLog.h"
 #include "TrainerNavigation.h"
@@ -30,16 +33,21 @@
 #pragma comment(lib, "Winmm.lib")  // for playing sounds
 
 #include "globals.h"
+#include "TrainerFlight.h"
 
 #include <fstream>   // for std::ifstream
 #include <string>    // for std::string, std::getline
 #include <algorithm> // for std::clamp
 #include "../ext/assets/Font.h"
+#include "TrainerLayout.h"
 #include "appearance.h"
 
 // Globals
 HINSTANCE dll_handle;
-bool Detach_ImGui = false;
+std::atomic<bool> Detach_ImGui{ false };
+bool disableAllHotkeys = false;
+bool blockHotkeysLast = false;
+bool deactivateHomeLast = false;
 bool show = false; // used to toggle menu
 
 // Custom FPS limit. Keep the edit buffer separate until Enter is pressed.
@@ -153,7 +161,8 @@ uintptr_t JumpBack2{};
 
 // Player Movement Speed
 bool speed1_Flag{ false };
-float playerSpeed{ 100.0f };
+bool playerFly_Flag{ false };
+float playerSpeed{ 200.0f };
 // Get View Angles
 uintptr_t JumpBack6{};
 uintptr_t pitch{};
@@ -406,53 +415,9 @@ void DrawGeneralStats(float scale)
 	}
 }
 
-void PlayerSpeed_Function()
+bool ReadMovementController(XINPUT_STATE& state)
 {
-	float currentSpeed = playerSpeed;
-
-	if (GetAsyncKeyState('Z') & 0x8000)  // Speed up
-	{
-		currentSpeed = playerSpeed * 2.0f;
-	}
-	else if (GetAsyncKeyState('C') & 0x8000)  // Slow down
-	{
-		currentSpeed = playerSpeed / 2.0f;
-	}
-	
-	if (GetAsyncKeyState(VK_CAPITAL) & 0x8000)  // Forwards (in the direction the mouse is facing)
-	{
-		if (pCoords && pitch)
-		{
-			float yawVX = *(float*)(uintptr_t)(pitch + 0x0);
-			float yawVY = *(float*)(uintptr_t)(pitch + 0x8);
-			
-			float posX = *(float*)(uintptr_t)(pCoords + 0x0);
-			float posZ = *(float*)(uintptr_t)(pCoords + 0x8);
-
-			*(float*)((uintptr_t)pCoords + 0x0) = posX + currentSpeed * yawVY;
-			*(float*)((uintptr_t)pCoords + 0x8) = posZ + currentSpeed * yawVX * -1.0f;
-		}
-	}
-
-	if (GetAsyncKeyState('X') & 0x8000)  // Upwards (for flying)
-	{
-		if (pCoords)
-		{
-			float posY = *(float*)(uintptr_t)(pCoords + 0x4);
-			
-			*(float*)((uintptr_t)pCoords + 0x4) = posY + currentSpeed;
-		}
-	}
-
-	if (GetAsyncKeyState('Y') & 0x8000)  // Downwards (in case player went to the roof of a building and needs to come back down)
-	{
-		if (pCoords)
-		{
-			float posY = *(float*)(uintptr_t)(pCoords + 0x4);
-
-			*(float*)((uintptr_t)pCoords + 0x4) = posY - currentSpeed;
-		}
-	}
+    return TrainerInputCapture::ReadMovementController(state);
 }
 
 // NPC Spawner - GCL actor program hashes.
@@ -1177,7 +1142,7 @@ enum WeaponID : int
 	S_G_MINE = 0x41,
 	C4 = 0x42,
 	S_G_SATCHEL = 0x43,
-	
+
 	// ETC
 	STUN_KNIFE = 0x1,
 	MAGAZINE = 0x3E,
@@ -1289,7 +1254,7 @@ enum ItemID : int
 	DISGUISE_E_E = 0x1C,
 	SUIT = 0x1E,
 	ALTAIR = 0x1D,
-	
+
 	// FACECAMOS
 	FACE_CAMO = 0x1F,
 	YOUNG_SNAKE = 0x20,
@@ -1423,7 +1388,7 @@ static const w_StateOption w_StateOptions[] = {
 	{ "Acquire Unlock", WeaponState::Acquire_Weapon_Unlock },
 	//{ "Un-Own", WeaponState::Unowned_Weapon },
 };
-  
+
 static const std::vector<InventoryCategory> g_AllCategories = {
 	// --- WEAPONS ---
 	{
@@ -1528,7 +1493,7 @@ static const std::vector<InventoryCategory> g_AllCategories = {
 			//{"SOP DESTAB", WeaponID::SOP_DESTAB, true }
 		}
 	},
-	
+
 	// --- BULLETS ---
 	{
 		"Bullets",
@@ -1622,7 +1587,7 @@ static const std::vector<InventoryCategory> g_AllCategories = {
 			{"FOREGRIP B", AttachmentID::FOREGRIP_B, true}
 		}
 	},
-	
+
 	// --- ITEMS ---
 	{
 		"Items",
@@ -1663,7 +1628,7 @@ static const std::vector<InventoryCategory> g_AllCategories = {
 			{"BATTERY", ItemID::BATTERY, false}
 		}
 	},
-	
+
 	// --- DISGUISES ---
 	{
 		"Disguises",
@@ -2342,6 +2307,7 @@ void deactivate_All()
 	Stealth_Ghost_Flag = false;
 	NoAlerts_Flag = false;
 	speed1_Flag = false;
+	playerFly_Flag = false;
 	items_Flag = false;
 	toggle0 = false;
 	toggle1 = false;
@@ -2525,6 +2491,25 @@ bool get_present_pointer()
 	if (!runGclScriptAddress || !registerActorAddress || !restoreActorVitalsAddress)
 		return false;
 
+
+    const uintptr_t nativeMotion = FindAob("48 8B C4 55 53 41 56 48 8D 68 A1 48 81 EC A0 00 00 00 4C 8B 99 80 01 00 00 48 8B D9");
+    const uintptr_t pauseClear = FindAob("48 83 EC 28 44 8B 0D ?? ?? ?? ?? 44 85 C9 74 ?? 44 8B C1");
+    // Use the unmodified body, not the prologue owned by MGSFPSUnlock's demo hook.
+    const uintptr_t demoGlobals = FindAob("48 8B 1D ?? ?? ?? ?? 48 8D A9 90 00 00 00 33 F6 4C 8D 3D");
+    const uintptr_t registryAccessor = FindAob("8D 41 01 48 98 48 8D 0D ?? ?? ?? ?? 48 C1 E0 07 48 03 C1 C3");
+    const uintptr_t collisionResolver = FindAob("40 56 57 41 57 48 83 EC 50 48 89 6C 24 78 49 8B F1 4C 89 B4 24 80 00 00 00 48 8B EA");
+    const uintptr_t cinematicCheck = FindAob("8B 0D ?? ?? ?? ?? 33 C0 0B 0D ?? ?? ?? ?? 81 E1 00 00 80 38 81 F9 00 00 00 10 0F 94 C0 C3");
+    if (!nativeMotion || !pauseClear || !demoGlobals || !registryAccessor || !collisionResolver || !cinematicCheck || !TrainerFlight::Install(
+        reinterpret_cast<void*>(nativeMotion),
+        reinterpret_cast<const volatile uint32_t*>(ReassembleRelativeTarget(pauseClear + 4, 3, 7)),
+        reinterpret_cast<void*>(cinematicCheck),
+        reinterpret_cast<const volatile float*>(ReassembleRelativeTarget(demoGlobals + 16, 3, 7)),
+        ReassembleRelativeTarget(registryAccessor + 5, 3, 7), collisionResolver))
+    {
+        TrainerLog::Write("Movement helper or native guard lookup failed.");
+        return false;
+    }
+
 	DXGI_SWAP_CHAIN_DESC sd;
 	ZeroMemory(&sd, sizeof(sd));
 	sd.BufferCount = 2;
@@ -2569,7 +2554,8 @@ WNDPROC oWndProc;
 extern LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 {
-	
+	if (!TrainerMenuInput::Ready()) return oWndProc ? CallWindowProc(oWndProc, hWnd, uMsg, wParam, lParam) : DefWindowProc(hWnd, uMsg, wParam, lParam);
+
 	/*if (uMsg == WM_KEYDOWN)
 	{
 		if (wParam == VK_INSERT) 
@@ -2577,9 +2563,12 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 			show = !show;
 		}
 	}*/
-	
+
 	ImGui_ImplWin32_WndProcHandler(hWnd, uMsg, wParam, lParam);
-	
+    LRESULT captureResult = 0;
+    if (TrainerInputCapture::FilterWindowMessage(show, hWnd, uMsg, wParam, lParam, captureResult))
+        return captureResult;
+
 	if (show)
 	{
 		switch (uMsg)
@@ -2620,14 +2609,6 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 }
 
 
-// to align ImGui text
-void align_text(const char* text, float width_avail, float padding = 0)
-{
-	ImVec2 size = ImGui::CalcTextSize(text);
-	ImGui::SameLine(((width_avail / 1.1f) - (size.x / 1.1f)) + padding);
-	ImGui::Text(text);
-}
-
 static void HelpMarker(const char* desc)
 {
 	ImGui::TextDisabled("(?)");
@@ -2656,6 +2637,11 @@ HWND window = NULL;
 ID3D11Device* p_device = NULL;
 ID3D11DeviceContext* p_context = NULL;
 ID3D11RenderTargetView* mainRenderTargetView = NULL;
+static bool CheatKeyDown(int key)
+{
+    return !disableAllHotkeys && GetForegroundWindow() == window && (GetAsyncKeyState(key) & 0x8000) != 0;
+}
+
 static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_interval, UINT flags) 
 {
     TrainerLog::Callback();
@@ -2672,6 +2658,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 			TRAINER_LOG_STATUS("p_swap_chain->GetBuffer", p_swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBackBuffer));
 			TRAINER_LOG_STATUS("p_device->CreateRenderTargetView", p_device->CreateRenderTargetView(pBackBuffer, NULL, &mainRenderTargetView));
 			pBackBuffer->Release();
+			oWndProc = reinterpret_cast<WNDPROC>(GetWindowLongPtr(window, GWLP_WNDPROC));
 			oWndProc = (WNDPROC)TRAINER_LOG_WIN32("SetWindowLongPtr", SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)WndProc));
 			ImGui::CreateContext();
 			ImGuiIO& io = ImGui::GetIO();
@@ -2679,32 +2666,29 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 			//io.ConfigFlags = ImGuiConfigFlags_NoMouseCursorChange;
 			io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 			io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
-			TRAINER_LOG_BOOL("ImGui_ImplWin32_Init", ImGui_ImplWin32_Init(window));
-			TRAINER_LOG_BOOL("ImGui_ImplDX11_Init", ImGui_ImplDX11_Init(p_device, p_context));
+			const bool menuPlatformReady = TRAINER_LOG_BOOL("ImGui_ImplWin32_Init", ImGui_ImplWin32_Init(window));
+			const bool menuRendererReady = TRAINER_LOG_BOOL("ImGui_ImplDX11_Init", ImGui_ImplDX11_Init(p_device, p_context));
 			init = true;
+            TrainerMenuInput::SetReady(menuPlatformReady && menuRendererReady);
 			TrainerLog::Write("ImGui renderer initialization completed; window valid=%s.", IsWindow(window) ? "yes" : "no");
 			TrainerLog::Flush();
 		}
 		else
 			return TRAINER_LOG_STATUS("Original Present", p_present(p_swap_chain, sync_interval, flags));
 	}
+    if (!TrainerMenuInput::Ready()) return p_present(p_swap_chain, sync_interval, flags);
 
 	// Hotkeys //
-	if (GetAsyncKeyState(VK_INSERT) & 0x8000) {
-		if (!insertLast) {
-			show = !show;
-			TrainerLog::Menu(show);
-			insertLast = true;
-		}
+	if (TrainerMenuInput::Pressed() && GetForegroundWindow() == window)
+	{
+		show = !show;
+		TrainerLog::Menu(show);
 	}
-	else {
-		insertLast = false;
-	}
-			
-	if (!(GetAsyncKeyState(VK_MENU) & 0x8000))
+
+	if (!(CheatKeyDown(VK_MENU)))
 	{
 		// Hotkey: Invulnerable
-		if (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD0)) {
 			if (!num0Last) {
 				invulnerable_Flag = !invulnerable_Flag;
 				PlayToggleSound(invulnerable_Flag);
@@ -2716,7 +2700,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Infinite Health
-		if (GetAsyncKeyState(VK_NUMPAD1) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD1)) {
 			if (!num1Last) {
 				infiniteHP_Flag = !infiniteHP_Flag;
 				PlayToggleSound(infiniteHP_Flag);
@@ -2728,7 +2712,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: One-Hit Kill
-		/*if (GetAsyncKeyState(VK_NUMPAD2) & 0x8000) {
+		/*if (CheatKeyDown(VK_NUMPAD2)) {
 			if (!num2Last) {
 				ohk_Flag = !ohk_Flag;
 				PlayToggleSound(ohk_Flag);
@@ -2740,7 +2724,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}*/
 
 		// Hotkey: One-Hit Tranq
-		if (GetAsyncKeyState(VK_NUMPAD3) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD3)) {
 			if (!num3Last) {
 				oht_Flag = !oht_Flag;
 				PlayToggleSound(oht_Flag);
@@ -2752,10 +2736,10 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Stealth Camo
-		if (GetAsyncKeyState(VK_NUMPAD4) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD4)) {
 			if (!num4Last) {
 				stealthCamo_Flag = !stealthCamo_Flag;
-				
+
 				SetSilentFootsteps(stealthCamo_Flag);
 
 				PlayToggleSound(stealthCamo_Flag);
@@ -2767,7 +2751,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: No Reload
-		if (GetAsyncKeyState(VK_NUMPAD5) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD5)) {
 			if (!num5Last) {
 				NoReload_Flag = !NoReload_Flag;
 				PlayToggleSound(NoReload_Flag);
@@ -2779,7 +2763,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Infinite Ammo (Firearms)
-		if (GetAsyncKeyState(VK_NUMPAD6) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD6)) {
 			if (!num6Last) {
 				infiniteAmmo_Flag = !infiniteAmmo_Flag;
 				PlayToggleSound(infiniteAmmo_Flag);
@@ -2791,7 +2775,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Infinite Suppressors
-		if (GetAsyncKeyState(VK_NUMPAD7) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD7)) {
 			if (!num7Last) {
 				InfiniteSuppressors_Flag = !InfiniteSuppressors_Flag;
 				PlayToggleSound(InfiniteSuppressors_Flag);
@@ -2801,9 +2785,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		else {
 			num7Last = false;
 		}
-		
+
 		// Hotkey: Infinite Items
-		if (GetAsyncKeyState(VK_NUMPAD8) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD8)) {
 			if (!num8Last) {
 				items_Flag = !items_Flag;
 
@@ -2818,7 +2802,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Fly/Super Run
-		if (GetAsyncKeyState(VK_NUMPAD9) & 0x8000) {
+		if (CheatKeyDown(VK_NUMPAD9)) {
 			if (!num9Last) {
 				speed1_Flag = !speed1_Flag;
 				PlayToggleSound(speed1_Flag);
@@ -2830,20 +2814,25 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 	}
 
-	//if (GetAsyncKeyState(VK_MENU) & 0x8000)
-	//{
-	//	// Hotkey: Fly/Super Run
-	//	if (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) {
-	//		if (!altNum0Last) {
-	//			speed1_Flag = !speed1_Flag;
-	//			PlayToggleSound(speed1_Flag);
-	//			altNum0Last = true;
-	//		}
-	//	}
-	//	else {
-	//		altNum0Last = false;
-	//	}
-	//}
+
+    if (CheatKeyDown(VK_MENU) && CheatKeyDown(VK_NUMPAD0))
+    {
+        if (!altNum0Last) { playerFly_Flag = !playerFly_Flag; PlayToggleSound(playerFly_Flag); }
+        altNum0Last = true;
+    }
+    else altNum0Last = false;
+
+    const bool homeDown = (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
+    const bool blockChord = GetForegroundWindow() == window && homeDown &&
+        (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000);
+    if (blockChord && !blockHotkeysLast) { disableAllHotkeys = !disableAllHotkeys; PlayToggleSound(disableAllHotkeys); }
+    blockHotkeysLast = blockChord;
+    if (homeDown && !deactivateHomeLast && CheatKeyDown(VK_MENU) && !(GetAsyncKeyState(VK_CONTROL) & 0x8000))
+    {
+        deactivate_All();
+        PlayToggleSound(false);
+    }
+    deactivateHomeLast = homeDown;
 
 	// player stats
 	if (toggle0)
@@ -2876,7 +2865,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		uintptr_t MGR_Health_ptr = PlayerStatAddress(playerHealthOffset + 0x28);
 		if (MGR_Health_ptr) *(int*)MGR_Health_ptr = MGR_hpValue;
 	}
-	
+
 	// items
 	if (toggle10)
 	{
@@ -2908,25 +2897,15 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		uintptr_t compress_ptr = itemArrayBase + 0x17C;
 		*(uint16_t*)compress_ptr = compressValue;
 	}
-	
-	if (speed1_Flag)
-	{
-		PlayerSpeed_Function();
-	}
-			
-	if (GetAsyncKeyState(VK_MENU) & 0x8000 && GetAsyncKeyState(VK_HOME) & 0x8000) 
-	{
-		deactivate_All();  // Deactivate all cheats/checkboxes
 
-		PlaySoundA(MAKEINTRESOURCEA(101), dll_handle, SND_RESOURCE | SND_ASYNC);
-	}
-
+	TrainerFlight::Publish(TrainerMenuInput::Ready(), show, window, speed1_Flag, playerFly_Flag, playerSpeed);
 	ImGuiIO& io = ImGui::GetIO();
 	fontManager.UpdateFont(io);
 
 	ImGui_ImplDX11_NewFrame();
 	TrainerNavigation::Configure(show, window);
 	ImGui_ImplWin32_NewFrame();
+	TrainerNavigation::RefreshMousePosition(show, window);
 
 	ImGui::NewFrame();
 	if (TrainerNavigation::ShouldToggleMenu(window))
@@ -2944,11 +2923,11 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		const int appearanceStyleColorCount = fontManager.PushStyleColors();
 		ImGuiStyle* style = &ImGui::GetStyle();
 		style->WindowTitleAlign = ImVec2(0.5, 0.5);
-				
+
 		if (ImGui::Begin("Metal Gear Solid 4: Guns of the Patriots (ImGui Trainer)", NULL, ImGuiWindowFlags_NoCollapse))
 		{
 			fontManager.PushContentTextColor();
-			
+
 			float defaultHeight = ImGui::GetFrameHeight();
 			float scale = fontManager.GetCurrentFontSize() / 35.0f;
 
@@ -2956,20 +2935,25 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 			{
 				if (ImGui::BeginTabItem("Main"))
 				{
+					align_text(nullptr, TextAlignment::BeginTab);
+					align_text("Numpad 0");
 					if (ImGui::Checkbox("Invulnerable", &invulnerable_Flag))
 					{
 						PlayToggleSound(invulnerable_Flag);
 					}
-					align_text("Numpad 0", ImGui::GetContentRegionAvail().x);
+
+
+					align_text("Numpad 1");
+
 
 					if (ImGui::Checkbox("Infinite Health", &infiniteHP_Flag))
 					{
 						PlayToggleSound(infiniteHP_Flag);
 					}
-					align_text("Numpad 1", ImGui::GetContentRegionAvail().x);
+
 
 					if (ImGui::TreeNode("Player")) {
-						ImGui::Indent(42.0f);
+
 						uintptr_t health_ptr = PlayerStatAddress(playerHealthOffset);
 						if (ImGui::Checkbox("##playerhealth", &toggle0))
 						{
@@ -3009,7 +2993,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 								PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 							}
 						}
-						
+
 						uintptr_t stress_ptr = PlayerStatAddress(playerHealthOffset + 8);
 						if (ImGui::Checkbox("##stress", &toggle2))
 						{
@@ -3091,20 +3075,21 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						}
 						ImGui::SameLine();
 						HelpMarker("Select the corresponding checkbox for any player stat to freeze its value");
-						ImGui::Unindent(42.0f);
+
 						ImGui::TreePop();
 					}
 
 					if (ImGui::TreeNode("Enemy"))
 					{
-						ImGui::Indent(42.0f);
+
+						align_text("Numpad 3");
 						if (ImGui::Checkbox("One-Hit Tranq", &oht_Flag))
 						{
 							PlayToggleSound(oht_Flag);
 						}
 						ImGui::SameLine();
 						HelpMarker("works on villain Beast forms like Laughing Octopus, Raging Raven, Crying Wolf, all their Beauty forms; Vamp, big Gekkos, and enemy NPCs");
-						align_text("Numpad 3", ImGui::GetContentRegionAvail().x + 42.0f);
+
 
 						if (ImGui::Checkbox("Kill All Enemies", &KillAllEnemies_Flag))
 						{
@@ -3119,17 +3104,19 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						}
 						ImGui::SameLine();
 						HelpMarker("For this, you don't need to enable both (this and the checkbox above) simultaneously. if you don't see an effect, try reloading checkpoint or your saved game after enabling both. this works fine on regular enemy NPCs, but I don't recommend using this with boss fights, for that, use One-Hit Tranq instead");
-						ImGui::Unindent(42.0f);
+
 						ImGui::TreePop();
 					}
 
 					if (ImGui::TreeNode("General Stats"))
 					{
-						ImGui::Indent(42.0f);
+
 						DrawGeneralStats(scale);
-						ImGui::Unindent(42.0f);
+
 						ImGui::TreePop();
 					}
+
+					align_text("Numpad 4");
 
 					if (ImGui::Checkbox("Stealth Camo", &stealthCamo_Flag))
 					{
@@ -3139,7 +3126,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					ImGui::SameLine();
 					HelpMarker("machines (like Gekkos, Dwarf Gekkos etc) or shooting your weapon near an enemy can still trigger an alert phase. regular enemy NPCs won't be able to spot you. This also gives silent footsteps");
-					align_text("Numpad 4", ImGui::GetContentRegionAvail().x);
+
 
 					if (ImGui::Checkbox("Stealth (Overdrive)", &Stealth_Overdrive_Flag))
 					{
@@ -3147,7 +3134,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					ImGui::SameLine();
 					HelpMarker("Experimental. FYI, this breaks the game a little. a second Stealth cheat. if you want, use it with Stealth Camo for Ultimate Stealth. with this Stealth cheat, enemies and machines (like Gekkos, Dwarf Gekkos etc) will not be able to see you (most of the time) or hear your footsteps, but you also won't be able to interact with them fully, you won't be able to CQC or hold enemies up. NPCs will usually ignore everyone, like PMC won't fight with the Resistance/Rebel Forces, but sometimes they do depending on the situation. They also usually ignore the player, but some enemies might still shoot at you, even though no alert phase is triggered. This can also reset the timer if activated during any active threat phase");
-					
+
 					if (ImGui::Checkbox("Stealth (Ghost)", &Stealth_Ghost_Flag))
 					{
 						PlayToggleSound(Stealth_Ghost_Flag);
@@ -3163,29 +3150,24 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					HelpMarker("Do not activate while already in an alert phase because it will freeze and restart the timer");
 
 					ImGui::NewLine();
-					if (ImGui::Button("Deactivate All Cheats"))
-					{
-						deactivate_All();  // Deactivate all cheats/checkboxes
-
-						PlaySoundA(MAKEINTRESOURCEA(101), dll_handle, SND_RESOURCE | SND_ASYNC);
-					}
-					//ImGui::SameLine();
-					//HelpMarker("");
-					align_text("Alt+Home", ImGui::GetContentRegionAvail().x);
-
-
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				if (ImGui::BeginTabItem("Weapon/Item"))
 				{
+					align_text(nullptr, TextAlignment::BeginTab);
+					align_text("Numpad 5");
 					if (ImGui::Checkbox("No Reload", &NoReload_Flag))
 					{
 						PlayToggleSound(NoReload_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("Enable then fire weapon in order to see the effect. You must have at least 1 bullet of the selected weapon");
-					align_text("Numpad 5", ImGui::GetContentRegionAvail().x);
+
+
+					align_text("Numpad 6");
+
 
 					if (ImGui::Checkbox("Infinite Ammo", &infiniteAmmo_Flag))
 					{
@@ -3193,7 +3175,10 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					ImGui::SameLine();
 					HelpMarker("Enable then fire weapon in order to see the effect. You must have at least 1 bullet of the selected weapon");
-					align_text("Numpad 6", ImGui::GetContentRegionAvail().x);
+
+
+					align_text("Numpad 7");
+
 
 					if (ImGui::Checkbox("Infinite Suppressors", &InfiniteSuppressors_Flag))
 					{
@@ -3201,8 +3186,11 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					ImGui::SameLine();
 					HelpMarker("This does not automatically give suppressors. You have to buy at least 1 suppressor from Drebin's shop for the weapon, attach it to the weapon and then fire weapon in order to see the effect");
-					align_text("Numpad 7", ImGui::GetContentRegionAvail().x);
-					
+
+
+					align_text("Numpad 8");
+
+
 					if (ImGui::Checkbox("Infinite Items", &items_Flag))
 					{
 						SetInfiniteItems(items_Flag);
@@ -3211,10 +3199,10 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					ImGui::SameLine();
 					HelpMarker("Enable then use any item to see effect. You must have at least 1 of the selected item");
-					align_text("Numpad 8", ImGui::GetContentRegionAvail().x);
-					
+
+
 					if (ImGui::TreeNode("some Item addresses")) {
-						ImGui::Indent(42.0f);
+
 						uintptr_t stunG_ptr = ammoArrayBase + 0x418;
 						if (ImGui::Checkbox("##stunG", &toggle10))
 						{
@@ -3332,7 +3320,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						}
 						ImGui::SameLine();
 						HelpMarker("Select the corresponding checkbox for any item to freeze its value");
-						ImGui::Unindent(42.0f);
+
 						ImGui::TreePop();
 					}
 
@@ -3343,7 +3331,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					ImGui::SetNextItemWidth(450.0f * scale);
 					bool isWeaponSubcategory = Is_Weapon_Subcategory(masterCategoryIdx);
 					const char* categoryPreview = isWeaponSubcategory ? "Weapons" : g_AllCategories[masterCategoryIdx].categoryName;
-					if (ImGui::BeginCombo("##MasterCategoryCombo", categoryPreview))
+					if (TrainerLayout::BeginRememberedCombo("##MasterCategoryCombo", categoryPreview))
 					{
 						if (ImGui::Selectable("Weapons", isWeaponSubcategory))
 						{
@@ -3361,7 +3349,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 								masterFilter.Clear();
 							}
 						}
-						if (isWeaponSubcategory) ImGui::SetItemDefaultFocus();
+
 
 						for (size_t i = 0; i < g_AllCategories.size(); ++i)
 						{
@@ -3378,9 +3366,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 									masterFilter.Clear();
 								}
 							}
-							if (is_selected) ImGui::SetItemDefaultFocus();
+
 						}
-						ImGui::EndCombo();
+						TrainerLayout::EndRememberedCombo();
 					}
 
 					isWeaponSubcategory = Is_Weapon_Subcategory(masterCategoryIdx);
@@ -3388,7 +3376,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					{
 						ImGui::Text("Select Weapon Category");
 						ImGui::SetNextItemWidth(450.0f * scale);
-						if (ImGui::BeginCombo("##MasterWeaponCategoryCombo", g_AllCategories[masterCategoryIdx].categoryName))
+						if (TrainerLayout::BeginRememberedCombo("##MasterWeaponCategoryCombo", g_AllCategories[masterCategoryIdx].categoryName))
 						{
 							for (size_t i = 0; i < g_AllCategories.size(); ++i)
 							{
@@ -3405,9 +3393,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 										masterFilter.Clear();
 									}
 								}
-								if (is_selected) ImGui::SetItemDefaultFocus();
+
 							}
-							ImGui::EndCombo();
+							TrainerLayout::EndRememberedCombo();
 						}
 					}
 
@@ -3415,7 +3403,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 					ImGui::Text("Select Item/Weapon");
 					ImGui::SetNextItemWidth(450.0f * scale);
-					if (ImGui::BeginCombo("##MasterItemCombo", activeCategory.entries[masterItemIdx].name))
+					if (TrainerLayout::BeginRememberedCombo("##MasterItemCombo", activeCategory.entries[masterItemIdx].name))
 					{
 						ImGui::SetNextItemWidth(350.0f * scale);
 						ImGui::InputText("Search", masterFilter.InputBuf, IM_ARRAYSIZE(masterFilter.InputBuf));
@@ -3431,10 +3419,10 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 								{
 									masterItemIdx = static_cast<int>(n);
 								}
-								if (is_selected) ImGui::SetItemDefaultFocus();
+
 							}
 						}
-						ImGui::EndCombo();
+						TrainerLayout::EndRememberedCombo();
 					}
 
 					bool isBulletCategory = Is_Bullet_Category(masterCategoryIdx);
@@ -3444,7 +3432,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					{
 						ImGui::Text("Select Weapon State");
 						ImGui::SetNextItemWidth(450.0f * scale);
-						if (ImGui::BeginCombo("##MasterWeaponStateCombo", w_StateOptions[masterWeaponStateIdx].name))
+						if (TrainerLayout::BeginRememberedCombo("##MasterWeaponStateCombo", w_StateOptions[masterWeaponStateIdx].name))
 						{
 							for (int i = 0; i < IM_ARRAYSIZE(w_StateOptions); ++i)
 							{
@@ -3453,9 +3441,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 								{
 									masterWeaponStateIdx = i;
 								}
-								if (is_selected) ImGui::SetItemDefaultFocus();
+
 							}
-							ImGui::EndCombo();
+							TrainerLayout::EndRememberedCombo();
 						}
 					}
 					else if (isBulletCategory || (isAttachmentCategory && !selectedEntry.isWeapon))
@@ -3590,26 +3578,30 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					}
 					ImGui::PopID();
 
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				if (ImGui::BeginTabItem("Movement"))
 				{
-					if (ImGui::Checkbox("Player Fly/Super Run", &speed1_Flag))
-					{
-						PlayToggleSound(speed1_Flag);
-					}
-					ImGui::SameLine();
-					HelpMarker("Fly controls: \nCaps Lock - Forwards\nX - Upwards\nY - Downwards\nZ - Speed up\nC - Slow down\n\nYou can clip through walls with this. Also, lol don't press the hotkey during a cutscene. You might get stuck.");
-					align_text("Numpad 9", ImGui::GetContentRegionAvail().x);
-
-					if (speed1_Flag)
-					{
-						ImGui::Text("Player Speed Modifier");
-						ImGui::SameLine();
-						ImGui::SetNextItemWidth(400.0f * scale);
-						ImGui::SliderFloat("##SpeedSlider", &playerSpeed, 20.0f, 400.0f, "%.1f");
-					}
+					align_text(nullptr, TextAlignment::BeginTab);
+                    align_text("Numpad 9");
+                    if (ImGui::Checkbox("Player Speed", &speed1_Flag)) PlayToggleSound(speed1_Flag);
+                    ImGui::SameLine();
+                    HelpMarker("Horizontal movement. Snake faces the movement direction. Enable Player Fly separately to float and move vertically. Move the left stick gently for slower movement, or push it farther for faster movement.\n\nKeyboard:\nhold Caps Lock and control direction with mouse\nZ - Speed up\nC - Slow down\n\nController:\nhold Circle (B) and control direction with left stick");
+                    align_text("Alt+Numpad 0");
+                    if (ImGui::Checkbox("Player Fly", &playerFly_Flag)) PlayToggleSound(playerFly_Flag);
+                    ImGui::SameLine();
+                    HelpMarker("Float and move vertically. Enable Player Speed separately for horizontal movement.\n\nKeyboard:\nX - Upwards\nY - Downwards\nZ - Speed up\nC - Slow down\n\nController:\nD-pad up - Upwards\nD-pad down - Downwards");
+                    if (speed1_Flag || playerFly_Flag)
+                    {
+                        align_text(nullptr, TextAlignment::BeginChildren);
+                        ImGui::TextUnformatted("Player Speed Modifier");
+                        ImGui::SameLine();
+                        ImGui::SetNextItemWidth(400.0f * scale);
+                        ImGui::SliderFloat("##SpeedSlider", &playerSpeed, 20.0f, 400.0f, "%.1f");
+                        align_text(nullptr, TextAlignment::EndChildren);
+                    }
 
 					if (ImGui::TreeNode("Player Coordinates"))
 					{
@@ -3622,28 +3614,30 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)posx_ptr);
 							ImGui::SameLine();
 							ImGui::SetNextItemWidth(200.0f * scale);
-							ImGui::InputFloat("Player X", posx_ptr, 0.0f, 0.0f, "%.2f", ImGuiInputTextFlags_EnterReturnsTrue);
+							TrainerLayout::CoordinateOnEnter("Player X", posx_ptr);
 
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)posy_ptr);
 							ImGui::SameLine();
 							ImGui::SetNextItemWidth(200.0f * scale);
-							ImGui::InputFloat("Player Y", posy_ptr, 0.0f, 0.0f, "%.2f", ImGuiInputTextFlags_EnterReturnsTrue);
+							TrainerLayout::CoordinateOnEnter("Player Y", posy_ptr);
 
 							ImGui::Text("0x%llX", (unsigned long long)(uintptr_t)posz_ptr);
 							ImGui::SameLine();
 							ImGui::SetNextItemWidth(200.0f * scale);
-							ImGui::InputFloat("Player Z", posz_ptr, 0.0f, 0.0f, "%.2f", ImGuiInputTextFlags_EnterReturnsTrue);
+							TrainerLayout::CoordinateOnEnter("Player Z", posz_ptr);
 						}
 						ImGui::TreePop();
 					}
 					ImGui::SameLine();
-					HelpMarker("Enable Fly/Super Run and then move a little to see player coordinates show up here");
-					
+					HelpMarker("Move Snake briefly during gameplay to populate these coordinates. Press Enter to apply an edited value.");
+
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				/*if (ImGui::BeginTabItem("Actors"))
 				{
+					align_text(nullptr, TextAlignment::BeginTabNoHotkeys);
 					ImGui::Text("NPC Spawner");
 					ImGui::Separator();
 
@@ -3657,7 +3651,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					};
 					ImGui::Text("Select Stage");
 					ImGui::SetNextItemWidth(450.0f * scale);
-					if (ImGui::BeginCombo("##NpcStageCombo", stages[g_SelectedNpcCategory]))
+					if (TrainerLayout::BeginRememberedCombo("##NpcStageCombo", stages[g_SelectedNpcCategory]))
 					{
 						for (int i = 0; i < IM_ARRAYSIZE(stages); ++i)
 						{
@@ -3668,9 +3662,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 								g_SelectedNpc = 0;
 							}
 							if (selected)
-								ImGui::SetItemDefaultFocus();
+
 						}
-						ImGui::EndCombo();
+						TrainerLayout::EndRememberedCombo();
 					}
 
 					std::vector<const NpcDefinition*> visibleNpcs;
@@ -3684,7 +3678,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						g_SelectedNpc = 0;
 					ImGui::Text("Select NPC");
 					ImGui::SetNextItemWidth(450.0f * scale);
-					if (!visibleNpcs.empty() && ImGui::BeginCombo("##NpcCombo", visibleNpcs[g_SelectedNpc]->name))
+					if (!visibleNpcs.empty() && TrainerLayout::BeginRememberedCombo("##NpcCombo", visibleNpcs[g_SelectedNpc]->name))
 					{
 						for (int i = 0; i < static_cast<int>(visibleNpcs.size()); ++i)
 						{
@@ -3692,9 +3686,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							if (ImGui::Selectable(visibleNpcs[i]->name, selected))
 								g_SelectedNpc = i;
 							if (selected)
-								ImGui::SetItemDefaultFocus();
+
 						}
-						ImGui::EndCombo();
+						TrainerLayout::EndRememberedCombo();
 					}
 
 					ImGui::SetNextItemWidth(300.0f * scale);
@@ -3730,11 +3724,26 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					default: break;
 					}
 
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}*/
 
 				if (ImGui::BeginTabItem("Misc"))
 				{
+					align_text(nullptr, TextAlignment::BeginTab);
+                    align_text("Alt+Home");
+                    if (ImGui::Button("Deactivate All Cheats"))
+                    {
+                        deactivate_All();
+                        PlayToggleSound(false);
+                    }
+                    align_text("Ctrl+Alt+Home");
+                    if (ImGui::Checkbox("Disable all hotkeys", &disableAllHotkeys))
+                        PlayToggleSound(disableAllHotkeys);
+                    ImGui::NewLine();
+                    fontManager.FontCombo(dll_handle);
+                    fontManager.ColorControls(dll_handle);
+                    ImGui::NewLine();
 					ImGui::BeginDisabled(mgsFpsUnlockLoaded);
 					if (ImGui::Checkbox("Custom FPS Limit", &customFpsEnabled))
 					{
@@ -3747,6 +3756,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					HelpMarker("Enter a whole-number FPS limit, then press Enter to apply it. A value of 0 unlocks the frame rate.");
 					if (customFpsEnabled || mgsFpsUnlockLoaded)
 					{
+						align_text(nullptr, TextAlignment::BeginChildren);
 						ImGui::SetNextItemWidth(180.0f * scale);
 						if (ImGui::InputInt("FPS Limit", &fpsLimitInput, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue))
 						{
@@ -3758,38 +3768,43 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							PlaySoundA(MAKEINTRESOURCEA(102), dll_handle, SND_RESOURCE | SND_ASYNC);
 						}
 
+						align_text(nullptr, TextAlignment::EndChildren);
 					}
 					ImGui::EndDisabled();
 					if (mgsFpsUnlockLoaded)
 						ImGui::TextWrapped("FPS controlled by MGSFPSUnlock. Set your frame rate in MGSFPSUnlock.ini. If you want to use my menu's FPS limiter, you'll need to remove MGSFPSUnlock.asi from game directory because they conflict with each other");
 					if (customFpsEnabled || mgsFpsUnlockLoaded)
 					{
+						align_text(nullptr, TextAlignment::BeginChildren);
 						if (measuredGameFps > 0.0f)
 							ImGui::Text("Current Game FPS: %.1f", measuredGameFps);
 						else
 							ImGui::Text("Current Game FPS: measuring...");
+						align_text(nullptr, TextAlignment::EndChildren);
 					}
 
 					ImGui::NewLine();
-					fontManager.FontCombo(dll_handle);
-					fontManager.ColorControls(dll_handle);
+
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				if (ImGui::BeginTabItem("Notes"))
 				{
+					align_text(nullptr, TextAlignment::BeginTabNoHotkeys);
 					ImGui::Text("Select the corresponding checkbox for any player stat (psyche, stress, etc) or item (ration, noodles, etc) to freeze its value");
+					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
 
 				ImGui::EndTabBar();
 			}
 			ImGui::PopStyleColor();
-			ImGui::PopStyleColor(appearanceStyleColorCount);
-
-			ImGui::End();
 		}
+		ImGui::End();
+		ImGui::PopStyleColor(appearanceStyleColorCount);
 	}
+	TrainerFlight::Publish(TrainerMenuInput::Ready(), show, window, speed1_Flag, playerFly_Flag, playerSpeed);
 	ImGui::EndFrame();
 	ImGui::Render();
 
@@ -3809,13 +3824,22 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 DWORD __stdcall EjectThread(LPVOID lpParameter)
 {
 	Sleep(750);
-	TrainerLog::Close();
+    TrainerLog::Write("Waiting for rendering callbacks to return.");
+    TrainerRenderGate::WaitForCalls();
+    if (TRAINER_LOG_STATUS("MH_Uninitialize", MH_Uninitialize()) != MH_OK) return 0;
+    TrainerLog::Write("Hooks released; unloading trainer DLL.");
+    TrainerLog::Close();
     FreeLibraryAndExitThread(dll_handle, 0);
 	return 0;
 }
 
 void Shutdown()
 {
+    static std::atomic<bool> shutdownStarted{false};
+    if (shutdownStarted.exchange(true)) return;
+    TrainerMenuInput::SetReady(false);
+    TrainerFlight::Stop();
+    show = false;
     TrainerLog::Write("Shutdown requested; restoring trainer hooks and rendering state.");
     TrainerLog::Flush();
 	fontManager.SaveConfiguration();
@@ -3825,14 +3849,13 @@ void Shutdown()
 	{
 		return;
 	}
+	TrainerFlight::WaitForCalls();
 	TrainerInputCapture::Shutdown();
-	if (TRAINER_LOG_STATUS("MH_Uninitialize", MH_Uninitialize()) != MH_OK)
-	{
-		return;
-	}
+	TrainerRenderGate::RetireAll();
 
 	// MinHook restores every AOB hook; deactivate_All restores the two direct patches.
 
+	TrainerMenuInput::SetReady(false);
 	ImGui_ImplDX11_Shutdown();
 	ImGui_ImplWin32_Shutdown();
 	ImGui::DestroyContext();
@@ -3842,7 +3865,8 @@ void Shutdown()
 	if (p_device) { p_device->Release(); p_device = NULL; }
 	TRAINER_LOG_WIN32("SetWindowLongPtr", SetWindowLongPtr(window, GWLP_WNDPROC, (LONG_PTR)(oWndProc)));
 
-	CreateThread(0, 0, EjectThread, 0, 0, 0);
+	HANDLE exitThread = CreateThread(0, 0, EjectThread, 0, 0, 0);
+	if (exitThread) CloseHandle(exitThread);
 }
 
 //"main" loop
@@ -3890,14 +3914,16 @@ int WINAPI main()
 		return fail();
 	}
 
-	if (TRAINER_LOG_STATUS("MH_CreateHook detour_present", MH_CreateHook(reinterpret_cast<void**>(p_present_target), &detour_present, reinterpret_cast<void**>(&p_present))) != MH_OK) {
+	if (TRAINER_LOG_STATUS("MH_CreateHook detour_present", MH_CreateHook(reinterpret_cast<void**>(p_present_target), TrainerRenderGate::Create(reinterpret_cast<void*>(p_present_target), reinterpret_cast<void*>(&detour_present), 3), reinterpret_cast<void**>(&p_present))) != MH_OK) {
 		return fail();
 	}
+
+	TrainerInputCapture::EnsureInstalled(true);
 
 	if (TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(p_present_target)) != MH_OK) {
 		return fail();
 	}
-		
+
 	TrainerLog::Ready();
 
     while (true)
@@ -3908,6 +3934,7 @@ int WINAPI main()
 			Detach_ImGui = true;
 			break;
 		}
+        Sleep(10);
 	}
 }
 
@@ -3917,7 +3944,8 @@ BOOL __stdcall DllMain(HINSTANCE hModule, DWORD dwReason, LPVOID lpReserved)
 	if (dwReason == DLL_PROCESS_ATTACH)
 	{
 		dll_handle = hModule;
-		CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)main, NULL, 0, NULL);
+		HANDLE setupThread = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)main, NULL, 0, NULL);
+		if (setupThread) CloseHandle(setupThread);
 	}
 	else if (dwReason == DLL_PROCESS_DETACH)
 	{

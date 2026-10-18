@@ -33,7 +33,7 @@ public:
     void FontCombo(HMODULE dllHandle) noexcept {
         static const char* items[] = { "x1", "x2", "x3", "x4", "x5" };
         ImGui::SetNextItemWidth(200.0f * GetScale());
-        if (ImGui::Combo("Select a font size", &selectedIndex, items, IM_ARRAYSIZE(items))) {
+        if (TrainerLayout::RememberedCombo("Select a font size", &selectedIndex, items, IM_ARRAYSIZE(items))) {
             SaveSettings();
             fontNeedsUpdate = true;
             PlaySoundA(MAKEINTRESOURCEA(102), dllHandle, SND_RESOURCE | SND_ASYNC);
@@ -119,7 +119,10 @@ public:
 
     int PushStyleColors() const noexcept {
         ImGui::PushStyleColor(ImGuiCol_Text, accentColor);
-        ImGui::PushStyleColor(ImGuiCol_TitleBgActive, ScaledColor(darkNeutralColor, 1.0f, 180.0f / 255.0f));
+        const ImVec4 titleBackground = ScaledColor(darkNeutralColor, 1.0f, 1.0f - menuTransparency);
+        ImGui::PushStyleColor(ImGuiCol_TitleBg, titleBackground);
+        ImGui::PushStyleColor(ImGuiCol_TitleBgActive, titleBackground);
+        ImGui::PushStyleColor(ImGuiCol_TitleBgCollapsed, titleBackground);
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ScaledColor(windowBackgroundColor, 1.0f, 1.0f - menuTransparency));
         ImGui::PushStyleColor(ImGuiCol_PopupBg, ScaledColor(windowBackgroundColor, 1.0f, 1.0f - menuTransparency));
         ImGui::PushStyleColor(ImGuiCol_CheckMark, accentColor);
@@ -141,7 +144,7 @@ public:
         ImGui::PushStyleColor(ImGuiCol_ResizeGrip, ScaledColor(accentColor, 0.60f, 180.0f / 255.0f));
         ImGui::PushStyleColor(ImGuiCol_ResizeGripActive, ScaledColor(darkNeutralColor, 1.0f, 180.0f / 255.0f));
         ImGui::PushStyleColor(ImGuiCol_ResizeGripHovered, ScaledColor(hoverNeutralColor, 1.0f, 180.0f / 255.0f));
-        return 23;
+        return 25;
     }
 
 private:

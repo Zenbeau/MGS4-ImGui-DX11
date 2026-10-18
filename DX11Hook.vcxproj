@@ -83,14 +83,14 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <LinkIncremental>true</LinkIncremental>
     <LibraryPath>$(SolutionDir)MinHook;$(LibraryPath)</LibraryPath>
-    <OutDir>$(SolutionDir)build\</OutDir>
-    <IntDir>$(SolutionDir)build\intermediates\</IntDir>
+    <OutDir>$(ProjectDir)build\</OutDir>
+    <IntDir>$(ProjectDir)build\intermediates\</IntDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <LinkIncremental>false</LinkIncremental>
     <LibraryPath>$(SolutionDir)MinHook;$(LibraryPath)</LibraryPath>
-    <OutDir>$(SolutionDir)build\</OutDir>
-    <IntDir>$(SolutionDir)build\intermediates\</IntDir>
+    <OutDir>$(ProjectDir)build\</OutDir>
+    <IntDir>$(ProjectDir)build\intermediates\</IntDir>
   </PropertyGroup>
   <PropertyGroup Label="Vcpkg">
     <VcpkgEnabled>false</VcpkgEnabled>
@@ -242,5 +242,19 @@
   <!-- Keep the DLL and refresh a same-name ASI after every successful build. -->
   <Target Name="CopyTrainerAsi" AfterTargets="Build" Condition="'$(ConfigurationType)' == 'DynamicLibrary' and '$(TargetExt)' == '.dll'">
     <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(TargetDir)$(TargetName).asi" SkipUnchangedFiles="true" />
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File &quot;$(ProjectDir)..\Publish-ImGui.ps1&quot; -TargetPath &quot;$(TargetPath)&quot; -PublicRelativePath &quot;MGS4-ImGui-DX11&quot;" />
   </Target>
+<ItemGroup>
+    <ClInclude Include="src\TrainerMenuInput.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\TrainerRenderGate.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\TrainerLayout.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="src\TrainerFlight.h" />
+    <ClCompile Include="src\TrainerFlight.cpp" />
+  </ItemGroup>
 </Project>

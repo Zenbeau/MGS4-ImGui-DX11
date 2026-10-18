@@ -5,11 +5,12 @@ ALIGN 16
 
 EXTERN JumpBack7 : QWORD
 EXTERN pCoords : QWORD
+EXTERN controlledPlayerMotion : QWORD
 EXTERN ProcessNpcSpawnQueue : PROC
 
 PlayerCoords PROC
 newmem:
-  cmp dword ptr [rbx+4D0h],1
+  cmp rbx,[controlledPlayerMotion]
   jne originalcode
 
   push rax

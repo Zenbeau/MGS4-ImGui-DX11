@@ -21,6 +21,7 @@ namespace TrainerInputCapture
     namespace
     {
         static std::atomic<bool> menuOpen{ false };
+        static std::atomic<bool> shuttingDown{ false };
         static std::atomic<unsigned> callbacks{ 0 };
         static thread_local unsigned bypassDepth = 0;
         static uintptr_t trainerBegin = 0, trainerEnd = 0;
@@ -53,7 +54,8 @@ namespace TrainerInputCapture
         static bool ShouldBlock(const void* caller)
         {
             const uintptr_t address = reinterpret_cast<uintptr_t>(caller);
-            return menuOpen.load(std::memory_order_acquire) && !bypassDepth &&
+            return !shuttingDown.load(std::memory_order_acquire) &&
+                menuOpen.load(std::memory_order_acquire) && !bypassDepth &&
                 !(address >= trainerBegin && address < trainerEnd);
         }
 
@@ -83,8 +85,8 @@ namespace TrainerInputCapture
             const MH_STATUS create = MH_CreateHook(target, detour, original);
             if (create != MH_OK) { Log("Hook %s: create failed (%d)", name, int(create)); return false; }
             targets[targetCount++] = target;
-            const MH_STATUS enable = MH_EnableHook(target);
-            Log("Hook %s: %s (%d)", name, enable == MH_OK ? "enabled" : "enable failed", int(enable));
+            const MH_STATUS enable = MH_QueueEnableHook(target);
+            Log("Hook %s: %s (%d)", name, enable == MH_OK ? "queued" : "queue failed", int(enable));
             return enable == MH_OK;
         }
 
@@ -347,7 +349,8 @@ namespace TrainerInputCapture
 
         static void RemoveHooks()
         {
-            for (unsigned i = 0; i < targetCount; ++i) MH_DisableHook(targets[i]);
+            for (unsigned i = 0; i < targetCount; ++i) MH_QueueDisableHook(targets[i]);
+            MH_ApplyQueued();
             while (callbacks.load(std::memory_order_acquire)) Sleep(1);
             for (unsigned i = 0; i < targetCount; ++i) MH_RemoveHook(targets[i]);
             targetCount = 0;
@@ -359,7 +362,7 @@ namespace TrainerInputCapture
 
     static void EnsureInstalled(bool captureKeyboardMouse)
     {
-        if (attempted) return;
+        if (attempted || shuttingDown.load(std::memory_order_acquire)) return;
         attempted = true;
         fullCapture = captureKeyboardMouse;
         HMODULE owner = nullptr;
@@ -387,6 +390,7 @@ namespace TrainerInputCapture
 #undef INPUT_HOOK
             ok &= InstallDirectInputHooks(owner);
         }
+        if (ok) ok = MH_ApplyQueued() == MH_OK;
         installed = ok;
         if (!ok)
         {
@@ -396,8 +400,24 @@ namespace TrainerInputCapture
         Log("Input capture setup: %s (%s)", ok ? "ready" : "FAILED; hooks rolled back", fullCapture ? "keyboard/mouse/controller" : "controller only");
     }
 
+    static bool ReadMovementController(XINPUT_STATE& state)
+    {
+        if (!installed || shuttingDown.load()) return false;
+        static ULONGLONG retryAfter = 0;
+        if (GetTickCount64() < retryAfter) return false;
+        StateFn getState = nullptr;
+        for (const auto original : originalState) if (original) { getState=original; break; }
+        if (!getState) return false;
+        Bypass bypass;
+        for (DWORD user=0; user<4; ++user)
+            if (getState(user, &state) == ERROR_SUCCESS) { retryAfter=0; return true; }
+        retryAfter=GetTickCount64()+250;
+        return false;
+    }
+
     static void Update(bool open, HWND window)
     {
+        if (shuttingDown.load(std::memory_order_acquire)) open = false;
         gameWindow = window;
         if (!installed) return;
         const bool previous = menuOpen.load(std::memory_order_acquire);
@@ -433,6 +453,7 @@ namespace TrainerInputCapture
 
     static bool FilterWindowMessage(bool open, HWND window, UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result)
     {
+        if (shuttingDown.load(std::memory_order_acquire)) return false;
         Update(open, window);
         if (!open) return false;
         if ((message >= WM_KEYFIRST && message <= WM_KEYLAST) || message == WM_UNICHAR ||
@@ -449,8 +470,12 @@ namespace TrainerInputCapture
 
     static void Shutdown()
     {
+        if (shuttingDown.exchange(true, std::memory_order_acq_rel)) return;
         Update(false, gameWindow);
         RemoveHooks();
+        // A callback already in flight can suspend a device after Update
+        // resumed it. Restore again after RemoveHooks drains all callbacks.
+        ResumeDevices();
         if (ownsMinHookInitialization) { MH_Uninitialize(); ownsMinHookInitialization = false; }
     }
 }
