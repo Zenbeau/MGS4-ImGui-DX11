@@ -77,6 +77,18 @@ uintptr_t runGclScriptAddress{};
 uintptr_t registerActorAddress{};
 uintptr_t restoreActorVitalsAddress{};
 
+// Which cheats resolved against the running game build. A cheat whose signature
+// stops matching after an update stays false: its hook is never installed and its
+// menu controls and hotkey are disabled, while everything else keeps working.
+struct FeatureAvailability
+{
+	bool invulnerable{}, infiniteHealth{}, enemyState{}, oneHitTranq{};
+	bool stealthCamo{}, overdrive{}, ghost{}, noAlerts{};
+	bool noReload{}, infiniteAmmo{}, suppressors{}, infiniteItems{};
+	bool playerCoords{}, inventory{}, goldCamo{}, movement{}, fpsLimit{}, npcSpawn{};
+};
+FeatureAvailability g_Available;
+
 // Invulnerable
 uintptr_t JumpBack0{};
 bool invulnerable_Flag{ 0 };
@@ -365,6 +377,12 @@ uintptr_t PlayerStatAddress(uintptr_t offset)
 	return state ? state + offset : 0;
 }
 
+// Health, psyche, stress, battery and Rex health sit at offsets taken from the health signature.
+uintptr_t HealthStatAddress(uintptr_t offset)
+{
+	return playerHealthOffset ? PlayerStatAddress(playerHealthOffset + offset) : 0;
+}
+
 void DrawGeneralStats(float scale)
 {
 	struct Stat { const char* name; uintptr_t offset; ImGuiDataType type; };
@@ -633,7 +651,7 @@ static PmcSharedContext FindLoadedPmcSharedContext(uintptr_t excludedActor)
 extern "C" void ProcessNpcSpawnQueue()
 {
 	ProcessPickupNotices();
-	if (!g_NpcSpawnRequested.exchange(false, std::memory_order_acq_rel))
+	if (!g_NpcSpawnRequested.exchange(false, std::memory_order_acq_rel) || !g_Available.npcSpawn)
 		return;
 
 	if (!pCoords)
@@ -1754,6 +1772,8 @@ _Play_Pickup_Sound Play_Pickup_Sound{};
 
 void QueuePickupNotice(uint32_t category, uint32_t id, uint32_t quantity)
 {
+	if (!Queue_Pickup_Message || !Play_Pickup_Sound || !g_Available.playerCoords)
+		return;
 	PickupNotice notice{};
 	notice.category = category;
 	notice.id = id;
@@ -1832,7 +1852,7 @@ void Force_Weapon_State(int weaponID, uint16_t newState)
 
 void Give_Weapon(int weaponID, WORD weapon_state, bool showFirstAcquisitionNotification = false)
 {
-	if (weaponID < 0 || weaponID > 0x5E)
+	if (!g_Available.inventory || weaponID < 0 || weaponID > 0x5E)
 		return;
 
 	const bool isAcquiring = weapon_state != WeaponState::Unacquire_Weapon && weapon_state != 0xFFFF;
@@ -1908,6 +1928,8 @@ void Set_Bullet_Quantity(int ammoID, uint16_t newQuantity)
 
 void Give_Bullet(int ammoID, int ammo_amount, float ammo_grade_modifier = 1.0f)
 {
+	if (!g_Available.inventory)
+		return;
 	Acquire_Bullet(ammoID, ammo_amount, ammo_grade_modifier);
 	Set_Bullet_Quantity(ammoID, static_cast<uint16_t>(ammo_amount));
 }
@@ -1977,7 +1999,7 @@ void Set_Item_Quantity(int itemID, uint16_t newQuantity)
 
 void Give_Item(int itemID, uint16_t item_amount, bool showFirstAcquisitionNotification = false)
 {
-	if (itemID < 0 || itemID > 0x62)
+	if (!g_Available.inventory || itemID < 0 || itemID > 0x62)
 		return;
 
 	const bool isAcquiring = item_amount != 0;
@@ -2358,7 +2380,10 @@ bool get_present_pointer()
 	constexpr auto targetFpsSig = "40 55 48 8B EC 48 83 EC 50 8B 05 ?? ?? ?? ?? 83 F8 FF 0F 85 ?? ?? ?? ?? E8 ?? ?? ?? ?? 3D 80 00 00 00";
 	constexpr auto demoUpdateSig = "48 89 5C 24 20 55 56 57 41 54 41 57 48 83 EC 40 48 8B 1D ?? ?? ?? ?? 48 8D A9 90 00 00 00 33 F6";
 	constexpr auto sceneMessagePollSig = "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 41 54 41 55 41 56 41 57 48 83 EC 20 4C 8B E2 8B F1 E8 ?? ?? ?? ?? 85 C0";
-	constexpr auto goldCamoSig = "0F B6 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC C2 00 00";
+	// Previous function's tail, then two adjacent byte-flag getters; gold camo is the second.
+	// The Nov 2026 patch dropped the `ret 0` stub that used to follow it, so don't anchor past it.
+	constexpr auto goldCamoSig = "5B C3 CC 0F B6 05 ?? ?? ?? ?? C3 CC CC CC CC CC CC CC CC 0F B6 05 ?? ?? ?? ?? C3";
+	constexpr size_t goldCamoGetterOffset = 0x13;
 	constexpr auto footstepsSig = "32 C0 48 83 C4 20 5B C3 E8 ?? ?? ?? ?? 84 C0 74 ?? B0 01";
 	constexpr auto infiniteItemsSig = "0F B7 48 14 66 85 C9 7F 03 33 C0 C3 66 2B CA 66 89 48 14";
 	constexpr auto acquireWeaponSig = "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 63 F9 8B F2 0F 29 74 24 20 0F 28 F2 83 FF 5E";
@@ -2381,11 +2406,40 @@ bool get_present_pointer()
 	TrainerLog::Write("Lookup healthSite: %s", healthSite ? "found" : "missing/ambiguous");
 	const uintptr_t beautySite = TRAINER_LOG_BOOL("Signature lookup beautySig", FindAob(beautySig));
 	TrainerLog::Write("Lookup beautySite: %s", beautySite ? "found" : "missing/ambiguous");
-	const uintptr_t goldCamoGetter = TRAINER_LOG_BOOL("Signature lookup goldCamoSig", FindAob(goldCamoSig));
+	const uintptr_t goldCamoMatch = TRAINER_LOG_BOOL("Signature lookup goldCamoSig", FindAob(goldCamoSig));
+	uintptr_t goldCamoGetter = 0;
+	// The two getters read neighbouring bytes; reject a match where they don't.
+	if (goldCamoMatch &&
+		ReassembleRelativeTarget(goldCamoMatch + goldCamoGetterOffset, 3, 7) ==
+		ReassembleRelativeTarget(goldCamoMatch + goldCamoGetterOffset - 0x10, 3, 7) + 1)
+		goldCamoGetter = goldCamoMatch + goldCamoGetterOffset;
 	TrainerLog::Write("Lookup goldCamoGetter: %s", goldCamoGetter ? "found" : "missing/ambiguous");
-	if (!noReloadSite || !ammoSite || !overdriveSite || !healthSite || !beautySite || !goldCamoGetter)
-		return false;
-	goldCamoFlag = ReassembleRelativeTarget(goldCamoGetter, 3, 7);
+
+	// Every value an asm detour reads comes from that detour's own signature, so a
+	// missing signature only takes out its own cheat (its hook below fails too).
+	goldCamoFlag = goldCamoGetter ? ReassembleRelativeTarget(goldCamoGetter, 3, 7) : 0;
+	g_Available.goldCamo = goldCamoFlag != 0;
+	int32_t displacement{};
+	if (healthSite)
+	{
+		std::memcpy(&displacement, reinterpret_cast<const void*>(healthSite + 4), sizeof(displacement));
+		playerHealthOffset = displacement;
+	}
+	if (beautySite)
+	{
+		std::memcpy(&displacement, reinterpret_cast<const void*>(beautySite + 8), sizeof(displacement));
+		beautyStressOffset = displacement;
+	}
+	if (noReloadSite)
+	{
+		conditionaljumpA = ReassembleRelativeTarget(noReloadSite + 7, 2, 6);
+		noReloadData = ReassembleRelativeTarget(noReloadSite + 13, 3, 7);
+	}
+	if (ammoSite)
+		conditionaljumpAmmo = ReassembleRelativeTarget(ammoSite + 12, 2, 6);
+	if (overdriveSite)
+		callback1 = ReassembleRelativeTarget(overdriveSite + 9, 1, 5);
+
 	// MGSFPSUnlock owns these shared game functions when present. Skip the
 	// scans too: its detours may already have replaced the signature bytes.
 	if (!mgsFpsUnlockLoaded)
@@ -2396,68 +2450,69 @@ bool get_present_pointer()
 		TrainerLog::Write("Lookup demoUpdateSite: %s", demoUpdateSite ? "found" : "missing/ambiguous");
 		const uintptr_t sceneMessagePollSite = TRAINER_LOG_BOOL("Signature lookup sceneMessagePollSig", FindAob(sceneMessagePollSig));
 		TrainerLog::Write("Lookup sceneMessagePollSite: %s", sceneMessagePollSite ? "found" : "missing/ambiguous");
-		if (!targetFpsSite || !demoUpdateSite || !sceneMessagePollSite)
-			return false;
-		if (std::memcmp(reinterpret_cast<const void*>(demoUpdateSite + 0x20), "\x4C\x8D\x3D", 3) != 0)
-			return false;
-		nativeSceneTick = reinterpret_cast<const volatile int32_t*>(
-			ReassembleRelativeTarget(demoUpdateSite + 0x20, 3, 7) + 0x10);
-		if (TRAINER_LOG_STATUS("MH_CreateHook HookTargetFps", MH_CreateHook(reinterpret_cast<void*>(targetFpsSite), &HookTargetFps,
-			reinterpret_cast<void**>(&originalTargetFps))) != MH_OK)
-			return false;
-		if (TRAINER_LOG_STATUS("MH_CreateHook HookDemoUpdate", MH_CreateHook(reinterpret_cast<void*>(demoUpdateSite), &HookDemoUpdate,
-			reinterpret_cast<void**>(&originalDemoUpdate))) != MH_OK)
-			return false;
-		if (TRAINER_LOG_STATUS("MH_CreateHook HookSceneMessagePoll", MH_CreateHook(reinterpret_cast<void*>(sceneMessagePollSite), &HookSceneMessagePoll,
-			reinterpret_cast<void**>(&originalSceneMessagePoll))) != MH_OK)
-			return false;
-	}
-	int32_t displacement{};
-	std::memcpy(&displacement, reinterpret_cast<const void*>(healthSite + 4), sizeof(displacement));
-	playerHealthOffset = displacement;
-	std::memcpy(&displacement, reinterpret_cast<const void*>(beautySite + 8), sizeof(displacement));
-	beautyStressOffset = displacement;
-	conditionaljumpA = ReassembleRelativeTarget(noReloadSite + 7, 2, 6);
-	noReloadData = ReassembleRelativeTarget(noReloadSite + 13, 3, 7);
-	conditionaljumpAmmo = ReassembleRelativeTarget(ammoSite + 12, 2, 6);
-	callback1 = ReassembleRelativeTarget(overdriveSite + 9, 1, 5);
-
-	struct HookSpec { const char* name; const char* signature; size_t offset; size_t length; void* detour; uintptr_t* jumpBack; };
-	const HookSpec hooks[] = {
-		{ "Invulnerable", invulnerableSig, 0, 18, (void*)Invulnerable, &JumpBack0 },
-		{ "Infinite Health", healthSig, 0, 15, (void*)InfiniteHealth, &JumpBack1 },
-		{ "Enemy State", enemyStateSig, 0, 15, (void*)EnemyState, &JumpBack14 },
-		{ "No Reload", noReloadSig, 0, 20, (void*)NoReload, &JumpBack3 },
-		{ "Infinite Ammo Firearms", ammoSig, 0, 18, (void*)InfiniteAmmoF, &JumpBack4 },
-		{ "Infinite Ammo Throwables", throwableAmmoSig, 3, 17, (void*)InfiniteAmmoT, &JumpBack16 },
-		{ "Infinite Suppressors", suppressorsSig, 0, 16, (void*)InfiniteSuppressors, &JumpBack8 },
-		{ "Stealth Camo", camoFlagsSig, 0, 5, (void*)StealthCamo, &JumpBack5 },
-		{ "Stealth Overdrive", overdriveSig, 0, 14, (void*)StealthOverdrive, &JumpBack17 },
-		{ "Stealth Ghost", ghostSig, 0, 16, (void*)StealthGhost, &JumpBack18 },
-		{ "No Alerts", noAlertsSig, 0, 16, (void*)NoAlerts, &JumpBack2 },
-		{ "View Angles", viewAnglesSig, 0, 7, (void*)ViewAngles, &JumpBack6 },
-		{ "Player Coordinates", playerCoordsSig, 0, 15, (void*)PlayerCoords, &JumpBack7 },
-		{ "Octopus Raven Psyche", octopusRavenSig, 0, 15, (void*)oht_OctRav, &JumpBack9 },
-		{ "Wolf Psyche", wolfSig, 0, 14, (void*)oht_CWolf, &JumpBack10 },
-		{ "Vamp Psyche", vampSig, 0, 14, (void*)oht_Vamp, &JumpBack11 },
-		{ "Gekko Tranq", gekkoSig, 0, 14, (void*)oht_Gekkos, &JumpBack12 },
-		{ "Beauty Psyche", beautySig, 0, 18, (void*)oht_Beautys, &JumpBack13 },
-		{ "Enemy Psyche", enemyPsycheSig, 0, 15, (void*)oht_Enemy, &JumpBack15 }
-	};
-	for (const auto& hook : hooks)
-	{
-		if (!InstallAobHook(hook.signature, hook.offset, hook.length, hook.detour, *hook.jumpBack))
+		if (targetFpsSite && demoUpdateSite && sceneMessagePollSite &&
+			std::memcmp(reinterpret_cast<const void*>(demoUpdateSite + 0x20), "\x4C\x8D\x3D", 3) == 0)
 		{
-			TrainerLog::Write("Game hook failed: %s", hook.name);
-			std::string error = std::string("MGS4 hook failed: ") + hook.name;
-			OutputDebugStringA(error.c_str());
-			return false;
+			nativeSceneTick = reinterpret_cast<const volatile int32_t*>(
+				ReassembleRelativeTarget(demoUpdateSite + 0x20, 3, 7) + 0x10);
+			// The limiter needs all three hooks: install them together or not at all.
+			g_Available.fpsLimit =
+				TRAINER_LOG_STATUS("MH_CreateHook HookTargetFps", MH_CreateHook(reinterpret_cast<void*>(targetFpsSite), &HookTargetFps,
+					reinterpret_cast<void**>(&originalTargetFps))) == MH_OK &&
+				TRAINER_LOG_STATUS("MH_CreateHook HookDemoUpdate", MH_CreateHook(reinterpret_cast<void*>(demoUpdateSite), &HookDemoUpdate,
+					reinterpret_cast<void**>(&originalDemoUpdate))) == MH_OK &&
+				TRAINER_LOG_STATUS("MH_CreateHook HookSceneMessagePoll", MH_CreateHook(reinterpret_cast<void*>(sceneMessagePollSite), &HookSceneMessagePoll,
+					reinterpret_cast<void**>(&originalSceneMessagePoll))) == MH_OK;
+			if (!g_Available.fpsLimit)
+			{
+				MH_RemoveHook(reinterpret_cast<void*>(targetFpsSite));
+				MH_RemoveHook(reinterpret_cast<void*>(demoUpdateSite));
+				MH_RemoveHook(reinterpret_cast<void*>(sceneMessagePollSite));
+				nativeSceneTick = nullptr;
+			}
 		}
 	}
 
-	if (!CaptureCodePatch(footstepsSig, 8, 5, footstepPatch) ||
-		!CaptureCodePatch(infiniteItemsSig, 15, 4, infiniteItemsPatch))
-		return false;
+	struct HookSpec { const char* name; const char* signature; size_t offset; size_t length; void* detour; uintptr_t* jumpBack; bool* available; };
+	const HookSpec hooks[] = {
+		{ "Invulnerable", invulnerableSig, 0, 18, (void*)Invulnerable, &JumpBack0, &g_Available.invulnerable },
+		{ "Infinite Health", healthSig, 0, 15, (void*)InfiniteHealth, &JumpBack1, &g_Available.infiniteHealth },
+		{ "Enemy State", enemyStateSig, 0, 15, (void*)EnemyState, &JumpBack14, &g_Available.enemyState },
+		{ "No Reload", noReloadSig, 0, 20, (void*)NoReload, &JumpBack3, &g_Available.noReload },
+		{ "Infinite Ammo Firearms", ammoSig, 0, 18, (void*)InfiniteAmmoF, &JumpBack4, &g_Available.infiniteAmmo },
+		{ "Infinite Ammo Throwables", throwableAmmoSig, 3, 17, (void*)InfiniteAmmoT, &JumpBack16, &g_Available.infiniteAmmo },
+		{ "Infinite Suppressors", suppressorsSig, 0, 16, (void*)InfiniteSuppressors, &JumpBack8, &g_Available.suppressors },
+		{ "Stealth Camo", camoFlagsSig, 0, 5, (void*)StealthCamo, &JumpBack5, &g_Available.stealthCamo },
+		{ "Stealth Overdrive", overdriveSig, 0, 14, (void*)StealthOverdrive, &JumpBack17, &g_Available.overdrive },
+		{ "Stealth Ghost", ghostSig, 0, 16, (void*)StealthGhost, &JumpBack18, &g_Available.ghost },
+		{ "No Alerts", noAlertsSig, 0, 16, (void*)NoAlerts, &JumpBack2, &g_Available.noAlerts },
+		{ "View Angles", viewAnglesSig, 0, 7, (void*)ViewAngles, &JumpBack6, nullptr },
+		{ "Player Coordinates", playerCoordsSig, 0, 15, (void*)PlayerCoords, &JumpBack7, &g_Available.playerCoords },
+		// One-Hit Tranq stays usable while any of its six enemy types still resolves.
+		{ "Octopus Raven Psyche", octopusRavenSig, 0, 15, (void*)oht_OctRav, &JumpBack9, &g_Available.oneHitTranq },
+		{ "Wolf Psyche", wolfSig, 0, 14, (void*)oht_CWolf, &JumpBack10, &g_Available.oneHitTranq },
+		{ "Vamp Psyche", vampSig, 0, 14, (void*)oht_Vamp, &JumpBack11, &g_Available.oneHitTranq },
+		{ "Gekko Tranq", gekkoSig, 0, 14, (void*)oht_Gekkos, &JumpBack12, &g_Available.oneHitTranq },
+		{ "Beauty Psyche", beautySig, 0, 18, (void*)oht_Beautys, &JumpBack13, &g_Available.oneHitTranq },
+		{ "Enemy Psyche", enemyPsycheSig, 0, 15, (void*)oht_Enemy, &JumpBack15, &g_Available.oneHitTranq }
+	};
+	for (const auto& hook : hooks)
+	{
+		if (InstallAobHook(hook.signature, hook.offset, hook.length, hook.detour, *hook.jumpBack))
+		{
+			if (hook.available)
+				*hook.available = true;
+			continue;
+		}
+		TrainerLog::Write("Game hook unavailable: %s", hook.name);
+		std::string error = std::string("MGS4 hook unavailable: ") + hook.name;
+		OutputDebugStringA(error.c_str());
+	}
+
+	// Silent footsteps is a bonus on top of Stealth Camo; SetSilentFootsteps skips an uncaptured patch.
+	if (!CaptureCodePatch(footstepsSig, 8, 5, footstepPatch))
+		TrainerLog::Write("Code patch unavailable: Silent Footsteps");
+	g_Available.infiniteItems = CaptureCodePatch(infiniteItemsSig, 15, 4, infiniteItemsPatch);
 
 	Acquire_Weapon = reinterpret_cast<_Acquire_Weapon>(TRAINER_LOG_BOOL("Signature lookup acquireWeaponSig", FindAob(acquireWeaponSig)));
 	Mark_Weapon_Discovered = reinterpret_cast<_Mark_Weapon_Discovered>(TRAINER_LOG_BOOL("Signature lookup discoverWeaponSig", FindAob(discoverWeaponSig)));
@@ -2466,31 +2521,33 @@ bool get_present_pointer()
 	Play_Pickup_Sound = reinterpret_cast<_Play_Pickup_Sound>(TRAINER_LOG_BOOL("Signature lookup pickupSoundSig", FindAob(pickupSoundSig)));
 	Acquire_Bullet = reinterpret_cast<_Acquire_Bullet>(TRAINER_LOG_BOOL("Signature lookup acquireBulletSig", FindAob(acquireBulletSig)));
 	Acquire_Item = reinterpret_cast<_Acquire_Item>(TRAINER_LOG_BOOL("Signature lookup acquireItemSig", FindAob(acquireItemSig)));
-	if (!Acquire_Weapon || !Mark_Weapon_Discovered || !Queue_Acquisition_Notification ||
-		!Queue_Pickup_Message || !Play_Pickup_Sound || !Acquire_Bullet || !Acquire_Item)
-		return false;
 	const uintptr_t weaponSite = reinterpret_cast<uintptr_t>(Acquire_Weapon);
 	const uintptr_t ammoCallSite = reinterpret_cast<uintptr_t>(Acquire_Bullet);
 	const uintptr_t itemSite = reinterpret_cast<uintptr_t>(Acquire_Item);
 	const uintptr_t discoverySite = reinterpret_cast<uintptr_t>(Mark_Weapon_Discovered);
-	if (std::memcmp(reinterpret_cast<const void*>(discoverySite + 0x2A), "\x48\x8B\x0D", 3) != 0 ||
-		std::memcmp(reinterpret_cast<const void*>(weaponSite + 0x29), "\x48\x8D\x05", 3) != 0 ||
-		std::memcmp(reinterpret_cast<const void*>(ammoCallSite + 0x27), "\x48\x8D\x05", 3) != 0 ||
-		std::memcmp(reinterpret_cast<const void*>(itemSite + 0x23), "\x48\x8D\x05", 3) != 0 ||
-		std::memcmp(reinterpret_cast<const void*>(itemSite + 0x2E), "\x48\x8D\xB8", 3) != 0)
-		return false;
-	playerStateSlot = ReassembleRelativeTarget(discoverySite + 0x2A, 3, 7);
-	weaponArrayBase = ReassembleRelativeTarget(weaponSite + 0x29, 3, 7);
-	ammoArrayBase = ReassembleRelativeTarget(ammoCallSite + 0x27, 3, 7);
-	int32_t itemArrayOffset{};
-	std::memcpy(&itemArrayOffset, reinterpret_cast<const void*>(itemSite + 0x31), sizeof(itemArrayOffset));
-	itemArrayBase = ReassembleRelativeTarget(itemSite + 0x23, 3, 7) + itemArrayOffset;
+	// Resolve each data address on its own: player stats only need playerStateSlot.
+	if (discoverySite && std::memcmp(reinterpret_cast<const void*>(discoverySite + 0x2A), "\x48\x8B\x0D", 3) == 0)
+		playerStateSlot = ReassembleRelativeTarget(discoverySite + 0x2A, 3, 7);
+	if (weaponSite && std::memcmp(reinterpret_cast<const void*>(weaponSite + 0x29), "\x48\x8D\x05", 3) == 0)
+		weaponArrayBase = ReassembleRelativeTarget(weaponSite + 0x29, 3, 7);
+	if (ammoCallSite && std::memcmp(reinterpret_cast<const void*>(ammoCallSite + 0x27), "\x48\x8D\x05", 3) == 0)
+		ammoArrayBase = ReassembleRelativeTarget(ammoCallSite + 0x27, 3, 7);
+	if (itemSite && std::memcmp(reinterpret_cast<const void*>(itemSite + 0x23), "\x48\x8D\x05", 3) == 0 &&
+		std::memcmp(reinterpret_cast<const void*>(itemSite + 0x2E), "\x48\x8D\xB8", 3) == 0)
+	{
+		int32_t itemArrayOffset{};
+		std::memcpy(&itemArrayOffset, reinterpret_cast<const void*>(itemSite + 0x31), sizeof(itemArrayOffset));
+		itemArrayBase = ReassembleRelativeTarget(itemSite + 0x23, 3, 7) + itemArrayOffset;
+	}
+	// The give/freeze tools share these functions and arrays, so they work as one group.
+	g_Available.inventory = Acquire_Weapon && Mark_Weapon_Discovered && Queue_Acquisition_Notification &&
+		playerStateSlot && weaponArrayBase && ammoArrayBase && itemArrayBase;
+
 	runGclScriptAddress = TRAINER_LOG_BOOL("Signature lookup runGclScriptSig", FindAob(runGclScriptSig));
 	registerActorAddress = TRAINER_LOG_BOOL("Signature lookup registerActorSig", FindAob(registerActorSig));
 	restoreActorVitalsAddress = TRAINER_LOG_BOOL("Signature lookup restoreActorVitalsSig", FindAob(restoreActorVitalsSig));
-	if (!runGclScriptAddress || !registerActorAddress || !restoreActorVitalsAddress)
-		return false;
-
+	// main() also requires its two supporting spawn hooks before the spawner counts as available.
+	g_Available.npcSpawn = runGclScriptAddress && registerActorAddress && restoreActorVitalsAddress && playerStateSlot;
 
     const uintptr_t nativeMotion = FindAob("48 8B C4 55 53 41 56 48 8D 68 A1 48 81 EC A0 00 00 00 4C 8B 99 80 01 00 00 48 8B D9");
     const uintptr_t pauseClear = FindAob("48 83 EC 28 44 8B 0D ?? ?? ?? ?? 44 85 C9 74 ?? 44 8B C1");
@@ -2499,16 +2556,14 @@ bool get_present_pointer()
     const uintptr_t registryAccessor = FindAob("8D 41 01 48 98 48 8D 0D ?? ?? ?? ?? 48 C1 E0 07 48 03 C1 C3");
     const uintptr_t collisionResolver = FindAob("40 56 57 41 57 48 83 EC 50 48 89 6C 24 78 49 8B F1 4C 89 B4 24 80 00 00 00 48 8B EA");
     const uintptr_t cinematicCheck = FindAob("8B 0D ?? ?? ?? ?? 33 C0 0B 0D ?? ?? ?? ?? 81 E1 00 00 80 38 81 F9 00 00 00 10 0F 94 C0 C3");
-    if (!nativeMotion || !pauseClear || !demoGlobals || !registryAccessor || !collisionResolver || !cinematicCheck || !TrainerFlight::Install(
+    g_Available.movement = nativeMotion && pauseClear && demoGlobals && registryAccessor && collisionResolver && cinematicCheck && TrainerFlight::Install(
         reinterpret_cast<void*>(nativeMotion),
         reinterpret_cast<const volatile uint32_t*>(ReassembleRelativeTarget(pauseClear + 4, 3, 7)),
         reinterpret_cast<void*>(cinematicCheck),
         reinterpret_cast<const volatile float*>(ReassembleRelativeTarget(demoGlobals + 16, 3, 7)),
-        ReassembleRelativeTarget(registryAccessor + 5, 3, 7), collisionResolver))
-    {
+        ReassembleRelativeTarget(registryAccessor + 5, 3, 7), collisionResolver);
+    if (!g_Available.movement)
         TrainerLog::Write("Movement helper or native guard lookup failed.");
-        return false;
-    }
 
 	DXGI_SWAP_CHAIN_DESC sd;
 	ZeroMemory(&sd, sizeof(sd));
@@ -2609,6 +2664,44 @@ LRESULT __stdcall WndProc(const HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
 }
 
 
+// One line naming every cheat this game build disabled, so a patch's damage is obvious.
+void LogUnavailableFeatures()
+{
+	const std::pair<const char*, bool> features[] = {
+		{ "Invulnerable", g_Available.invulnerable }, { "Infinite Health", g_Available.infiniteHealth },
+		{ "Kill/Sleep All Enemies", g_Available.enemyState }, { "One-Hit Tranq", g_Available.oneHitTranq },
+		{ "Stealth Camo", g_Available.stealthCamo }, { "Stealth (Overdrive)", g_Available.overdrive },
+		{ "Stealth (Ghost)", g_Available.ghost }, { "No Alerts", g_Available.noAlerts },
+		{ "No Reload", g_Available.noReload }, { "Infinite Ammo", g_Available.infiniteAmmo },
+		{ "Infinite Suppressors", g_Available.suppressors }, { "Infinite Items", g_Available.infiniteItems },
+		{ "Get Any Item", g_Available.inventory }, { "Gold Camo", g_Available.goldCamo },
+		{ "Player Speed/Fly", g_Available.movement }, { "Player Coordinates", g_Available.playerCoords },
+		{ "Custom FPS Limit", g_Available.fpsLimit || mgsFpsUnlockLoaded }, { "NPC Spawner", g_Available.npcSpawn },
+	};
+	std::string missing;
+	for (const auto& [name, available] : features)
+		if (!available)
+			missing += (missing.empty() ? "" : ", ") + std::string(name);
+	if (missing.empty())
+		TrainerLog::Write("Feature check: every cheat is available.");
+	else
+		TrainerLog::Write("Feature check: unavailable in this game version: %s", missing.c_str());
+}
+
+// A cheat's checkbox, greyed out with a note when its signature didn't resolve.
+static bool FeatureCheckbox(const char* label, bool* flag, bool available)
+{
+	ImGui::BeginDisabled(!available);
+	const bool changed = ImGui::Checkbox(label, flag);
+	ImGui::EndDisabled();
+	if (!available)
+	{
+		ImGui::SameLine();
+		ImGui::TextDisabled("(unavailable in this game version)");
+	}
+	return changed;
+}
+
 static void HelpMarker(const char* desc)
 {
 	ImGui::TextDisabled("(?)");
@@ -2688,7 +2781,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	if (!(CheatKeyDown(VK_MENU)))
 	{
 		// Hotkey: Invulnerable
-		if (CheatKeyDown(VK_NUMPAD0)) {
+		if (g_Available.invulnerable && CheatKeyDown(VK_NUMPAD0)) {
 			if (!num0Last) {
 				invulnerable_Flag = !invulnerable_Flag;
 				PlayToggleSound(invulnerable_Flag);
@@ -2700,7 +2793,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Infinite Health
-		if (CheatKeyDown(VK_NUMPAD1)) {
+		if (g_Available.infiniteHealth && CheatKeyDown(VK_NUMPAD1)) {
 			if (!num1Last) {
 				infiniteHP_Flag = !infiniteHP_Flag;
 				PlayToggleSound(infiniteHP_Flag);
@@ -2724,7 +2817,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}*/
 
 		// Hotkey: One-Hit Tranq
-		if (CheatKeyDown(VK_NUMPAD3)) {
+		if (g_Available.oneHitTranq && CheatKeyDown(VK_NUMPAD3)) {
 			if (!num3Last) {
 				oht_Flag = !oht_Flag;
 				PlayToggleSound(oht_Flag);
@@ -2736,7 +2829,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Stealth Camo
-		if (CheatKeyDown(VK_NUMPAD4)) {
+		if (g_Available.stealthCamo && CheatKeyDown(VK_NUMPAD4)) {
 			if (!num4Last) {
 				stealthCamo_Flag = !stealthCamo_Flag;
 
@@ -2751,7 +2844,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: No Reload
-		if (CheatKeyDown(VK_NUMPAD5)) {
+		if (g_Available.noReload && CheatKeyDown(VK_NUMPAD5)) {
 			if (!num5Last) {
 				NoReload_Flag = !NoReload_Flag;
 				PlayToggleSound(NoReload_Flag);
@@ -2763,7 +2856,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Infinite Ammo (Firearms)
-		if (CheatKeyDown(VK_NUMPAD6)) {
+		if (g_Available.infiniteAmmo && CheatKeyDown(VK_NUMPAD6)) {
 			if (!num6Last) {
 				infiniteAmmo_Flag = !infiniteAmmo_Flag;
 				PlayToggleSound(infiniteAmmo_Flag);
@@ -2775,7 +2868,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Infinite Suppressors
-		if (CheatKeyDown(VK_NUMPAD7)) {
+		if (g_Available.suppressors && CheatKeyDown(VK_NUMPAD7)) {
 			if (!num7Last) {
 				InfiniteSuppressors_Flag = !InfiniteSuppressors_Flag;
 				PlayToggleSound(InfiniteSuppressors_Flag);
@@ -2787,7 +2880,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Infinite Items
-		if (CheatKeyDown(VK_NUMPAD8)) {
+		if (g_Available.infiniteItems && CheatKeyDown(VK_NUMPAD8)) {
 			if (!num8Last) {
 				items_Flag = !items_Flag;
 
@@ -2802,7 +2895,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 		}
 
 		// Hotkey: Fly/Super Run
-		if (CheatKeyDown(VK_NUMPAD9)) {
+		if (g_Available.movement && CheatKeyDown(VK_NUMPAD9)) {
 			if (!num9Last) {
 				speed1_Flag = !speed1_Flag;
 				PlayToggleSound(speed1_Flag);
@@ -2815,7 +2908,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	}
 
 
-    if (CheatKeyDown(VK_MENU) && CheatKeyDown(VK_NUMPAD0))
+    if (g_Available.movement && CheatKeyDown(VK_MENU) && CheatKeyDown(VK_NUMPAD0))
     {
         if (!altNum0Last) { playerFly_Flag = !playerFly_Flag; PlayToggleSound(playerFly_Flag); }
         altNum0Last = true;
@@ -2837,22 +2930,22 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	// player stats
 	if (toggle0)
 	{
-		uintptr_t health_ptr = PlayerStatAddress(playerHealthOffset);
+		uintptr_t health_ptr = HealthStatAddress(0);
 		if (health_ptr) *(uint16_t*)health_ptr = hpValue;
 	}
 	if (toggle1)
 	{
-		uintptr_t psyche_ptr = PlayerStatAddress(playerHealthOffset + 4);
+		uintptr_t psyche_ptr = HealthStatAddress(4);
 		if (psyche_ptr) *(uint16_t*)psyche_ptr = psycheValue;
 	}
 	if (toggle2)
 	{
-		uintptr_t stress_ptr = PlayerStatAddress(playerHealthOffset + 8);
+		uintptr_t stress_ptr = HealthStatAddress(8);
 		if (stress_ptr) *(uint16_t*)stress_ptr = stressValue;
 	}
 	if (toggle3)
 	{
-		uintptr_t battery_ptr = PlayerStatAddress(playerHealthOffset + 0xA);
+		uintptr_t battery_ptr = HealthStatAddress(0xA);
 		if (battery_ptr) *(uint16_t*)battery_ptr = batteryValue;
 	}
 	if (toggle9)
@@ -2862,40 +2955,40 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 	}
 	if (toggle11)
 	{
-		uintptr_t MGR_Health_ptr = PlayerStatAddress(playerHealthOffset + 0x28);
+		uintptr_t MGR_Health_ptr = HealthStatAddress(0x28);
 		if (MGR_Health_ptr) *(int*)MGR_Health_ptr = MGR_hpValue;
 	}
 
 	// items
 	if (toggle10)
 	{
-		uintptr_t stunG_ptr = ammoArrayBase + 0x418;
-		*(uint16_t*)stunG_ptr = stunGValue;
+		uintptr_t stunG_ptr = (ammoArrayBase ? ammoArrayBase + 0x418 : 0);
+		if (stunG_ptr) *(uint16_t*)stunG_ptr = stunGValue;
 	}
 	if (toggle4)
 	{
-		uintptr_t ration_ptr = itemArrayBase + 0x5C;
-		*(uint16_t*)ration_ptr = rationValue;
+		uintptr_t ration_ptr = (itemArrayBase ? itemArrayBase + 0x5C : 0);
+		if (ration_ptr) *(uint16_t*)ration_ptr = rationValue;
 	}
 	if (toggle5)
 	{
-		uintptr_t noodles_ptr = itemArrayBase + 0xA4;
-		*(uint16_t*)noodles_ptr = noodlesValue;
+		uintptr_t noodles_ptr = (itemArrayBase ? itemArrayBase + 0xA4 : 0);
+		if (noodles_ptr) *(uint16_t*)noodles_ptr = noodlesValue;
 	}
 	if (toggle6)
 	{
-		uintptr_t regain_ptr = itemArrayBase + 0xEC;
-		*(uint16_t*)regain_ptr = regainValue;
+		uintptr_t regain_ptr = (itemArrayBase ? itemArrayBase + 0xEC : 0);
+		if (regain_ptr) *(uint16_t*)regain_ptr = regainValue;
 	}
 	if (toggle7)
 	{
-		uintptr_t pentazemin_ptr = itemArrayBase + 0x134;
-		*(uint16_t*)pentazemin_ptr = pentazeminValue;
+		uintptr_t pentazemin_ptr = (itemArrayBase ? itemArrayBase + 0x134 : 0);
+		if (pentazemin_ptr) *(uint16_t*)pentazemin_ptr = pentazeminValue;
 	}
 	if (toggle8)
 	{
-		uintptr_t compress_ptr = itemArrayBase + 0x17C;
-		*(uint16_t*)compress_ptr = compressValue;
+		uintptr_t compress_ptr = (itemArrayBase ? itemArrayBase + 0x17C : 0);
+		if (compress_ptr) *(uint16_t*)compress_ptr = compressValue;
 	}
 
 	TrainerFlight::Publish(TrainerMenuInput::Ready(), show, window, speed1_Flag, playerFly_Flag, playerSpeed);
@@ -2937,7 +3030,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 				{
 					align_text(nullptr, TextAlignment::BeginTab);
 					align_text("Numpad 0");
-					if (ImGui::Checkbox("Invulnerable", &invulnerable_Flag))
+					if (FeatureCheckbox("Invulnerable", &invulnerable_Flag, g_Available.invulnerable))
 					{
 						PlayToggleSound(invulnerable_Flag);
 					}
@@ -2946,7 +3039,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					align_text("Numpad 1");
 
 
-					if (ImGui::Checkbox("Infinite Health", &infiniteHP_Flag))
+					if (FeatureCheckbox("Infinite Health", &infiniteHP_Flag, g_Available.infiniteHealth))
 					{
 						PlayToggleSound(infiniteHP_Flag);
 					}
@@ -2954,7 +3047,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 					if (ImGui::TreeNode("Player")) {
 
-						uintptr_t health_ptr = PlayerStatAddress(playerHealthOffset);
+						uintptr_t health_ptr = HealthStatAddress(0);
 						if (ImGui::Checkbox("##playerhealth", &toggle0))
 						{
 							if (health_ptr)
@@ -2974,7 +3067,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t psyche_ptr = PlayerStatAddress(playerHealthOffset + 4);
+						uintptr_t psyche_ptr = HealthStatAddress(4);
 						if (ImGui::Checkbox("##psyche", &toggle1))
 						{
 							if (psyche_ptr)
@@ -2994,7 +3087,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t stress_ptr = PlayerStatAddress(playerHealthOffset + 8);
+						uintptr_t stress_ptr = HealthStatAddress(8);
 						if (ImGui::Checkbox("##stress", &toggle2))
 						{
 							if (stress_ptr)
@@ -3014,7 +3107,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t battery_ptr = PlayerStatAddress(playerHealthOffset + 0xA);
+						uintptr_t battery_ptr = HealthStatAddress(0xA);
 						if (ImGui::Checkbox("##battery", &toggle3))
 						{
 							if (battery_ptr)
@@ -3054,7 +3147,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t MGR_Health_ptr = PlayerStatAddress(playerHealthOffset + 0x28);
+						uintptr_t MGR_Health_ptr = HealthStatAddress(0x28);
 						if (ImGui::Checkbox("##MGRHealth", &toggle11))
 						{
 							if (MGR_Health_ptr)
@@ -3083,7 +3176,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					{
 
 						align_text("Numpad 3");
-						if (ImGui::Checkbox("One-Hit Tranq", &oht_Flag))
+						if (FeatureCheckbox("One-Hit Tranq", &oht_Flag, g_Available.oneHitTranq))
 						{
 							PlayToggleSound(oht_Flag);
 						}
@@ -3091,14 +3184,14 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						HelpMarker("works on villain Beast forms like Laughing Octopus, Raging Raven, Crying Wolf, all their Beauty forms; Vamp, big Gekkos, and enemy NPCs");
 
 
-						if (ImGui::Checkbox("Kill All Enemies", &KillAllEnemies_Flag))
+						if (FeatureCheckbox("Kill All Enemies", &KillAllEnemies_Flag, g_Available.enemyState))
 						{
 							PlayToggleSound(KillAllEnemies_Flag);
 						}
 						ImGui::SameLine();
 						HelpMarker("To kill all, enable both 'Kill All Enemies' and 'Sleep All Enemies' simultaneously. if you still don't see an effect, try reloading checkpoint or your saved game after enabling both");
 
-						if (ImGui::Checkbox("Sleep All Enemies", &SleepAllEnemies_Flag))
+						if (FeatureCheckbox("Sleep All Enemies", &SleepAllEnemies_Flag, g_Available.enemyState))
 						{
 							PlayToggleSound(SleepAllEnemies_Flag);
 						}
@@ -3118,7 +3211,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 					align_text("Numpad 4");
 
-					if (ImGui::Checkbox("Stealth Camo", &stealthCamo_Flag))
+					if (FeatureCheckbox("Stealth Camo", &stealthCamo_Flag, g_Available.stealthCamo))
 					{
 						SetSilentFootsteps(stealthCamo_Flag);
 
@@ -3128,21 +3221,21 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					HelpMarker("machines (like Gekkos, Dwarf Gekkos etc) or shooting your weapon near an enemy can still trigger an alert phase. regular enemy NPCs won't be able to spot you. This also gives silent footsteps");
 
 
-					if (ImGui::Checkbox("Stealth (Overdrive)", &Stealth_Overdrive_Flag))
+					if (FeatureCheckbox("Stealth (Overdrive)", &Stealth_Overdrive_Flag, g_Available.overdrive))
 					{
 						PlayToggleSound(Stealth_Overdrive_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("Experimental. FYI, this breaks the game a little. a second Stealth cheat. if you want, use it with Stealth Camo for Ultimate Stealth. with this Stealth cheat, enemies and machines (like Gekkos, Dwarf Gekkos etc) will not be able to see you (most of the time) or hear your footsteps, but you also won't be able to interact with them fully, you won't be able to CQC or hold enemies up. NPCs will usually ignore everyone, like PMC won't fight with the Resistance/Rebel Forces, but sometimes they do depending on the situation. They also usually ignore the player, but some enemies might still shoot at you, even though no alert phase is triggered. This can also reset the timer if activated during any active threat phase");
 
-					if (ImGui::Checkbox("Stealth (Ghost)", &Stealth_Ghost_Flag))
+					if (FeatureCheckbox("Stealth (Ghost)", &Stealth_Ghost_Flag, g_Available.ghost))
 					{
 						PlayToggleSound(Stealth_Ghost_Flag);
 					}
 					ImGui::SameLine();
 					HelpMarker("third Stealth cheat. this is ok, but for a better Stealth cheat, just use Stealth Camo");
 
-					if (ImGui::Checkbox("No Alerts", &NoAlerts_Flag))
+					if (FeatureCheckbox("No Alerts", &NoAlerts_Flag, g_Available.noAlerts))
 					{
 						PlayToggleSound(NoAlerts_Flag);
 					}
@@ -3158,7 +3251,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 				{
 					align_text(nullptr, TextAlignment::BeginTab);
 					align_text("Numpad 5");
-					if (ImGui::Checkbox("No Reload", &NoReload_Flag))
+					if (FeatureCheckbox("No Reload", &NoReload_Flag, g_Available.noReload))
 					{
 						PlayToggleSound(NoReload_Flag);
 					}
@@ -3169,7 +3262,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					align_text("Numpad 6");
 
 
-					if (ImGui::Checkbox("Infinite Ammo", &infiniteAmmo_Flag))
+					if (FeatureCheckbox("Infinite Ammo", &infiniteAmmo_Flag, g_Available.infiniteAmmo))
 					{
 						PlayToggleSound(infiniteAmmo_Flag);
 					}
@@ -3180,7 +3273,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					align_text("Numpad 7");
 
 
-					if (ImGui::Checkbox("Infinite Suppressors", &InfiniteSuppressors_Flag))
+					if (FeatureCheckbox("Infinite Suppressors", &InfiniteSuppressors_Flag, g_Available.suppressors))
 					{
 						PlayToggleSound(InfiniteSuppressors_Flag);
 					}
@@ -3191,7 +3284,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 					align_text("Numpad 8");
 
 
-					if (ImGui::Checkbox("Infinite Items", &items_Flag))
+					if (FeatureCheckbox("Infinite Items", &items_Flag, g_Available.infiniteItems))
 					{
 						SetInfiniteItems(items_Flag);
 
@@ -3203,7 +3296,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 					if (ImGui::TreeNode("some Item addresses")) {
 
-						uintptr_t stunG_ptr = ammoArrayBase + 0x418;
+						uintptr_t stunG_ptr = (ammoArrayBase ? ammoArrayBase + 0x418 : 0);
 						if (ImGui::Checkbox("##stunG", &toggle10))
 						{
 							if (stunG_ptr)
@@ -3222,7 +3315,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t ration_ptr = itemArrayBase + 0x5C;
+						uintptr_t ration_ptr = (itemArrayBase ? itemArrayBase + 0x5C : 0);
 						if (ImGui::Checkbox("##ration", &toggle4))
 						{
 							if (ration_ptr)
@@ -3242,7 +3335,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t noodles_ptr = itemArrayBase + 0xA4;
+						uintptr_t noodles_ptr = (itemArrayBase ? itemArrayBase + 0xA4 : 0);
 						if (ImGui::Checkbox("##noodles", &toggle5))
 						{
 							if (noodles_ptr)
@@ -3262,7 +3355,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t regain_ptr = itemArrayBase + 0xEC;
+						uintptr_t regain_ptr = (itemArrayBase ? itemArrayBase + 0xEC : 0);
 						if (ImGui::Checkbox("##regain", &toggle6))
 						{
 							if (regain_ptr)
@@ -3281,7 +3374,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t pentazemin_ptr = itemArrayBase + 0x134;
+						uintptr_t pentazemin_ptr = (itemArrayBase ? itemArrayBase + 0x134 : 0);
 						if (ImGui::Checkbox("##pentazemin", &toggle7))
 						{
 							if (pentazemin_ptr)
@@ -3300,7 +3393,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 							}
 						}
 
-						uintptr_t compress_ptr = itemArrayBase + 0x17C;
+						uintptr_t compress_ptr = (itemArrayBase ? itemArrayBase + 0x17C : 0);
 						if (ImGui::Checkbox("##compress", &toggle8))
 						{
 							if (compress_ptr)
@@ -3326,6 +3419,9 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 
 					ImGui::NewLine();
 					ImGui::PushID("MasterInventoryManager");
+					if (!g_Available.inventory)
+						ImGui::TextDisabled("Get Any Item is unavailable in this game version.");
+					ImGui::BeginDisabled(!g_Available.inventory);
 					ImGui::Text("Get Any Item");
 					ImGui::Text("Select Category");
 					ImGui::SetNextItemWidth(450.0f * scale);
@@ -3473,7 +3569,13 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						);
 					}
 
-					if (ImGui::Button("Apply Individual Selection"))
+					const bool goldCamoUnavailable = selectedEntry.id == GoldCamoMenuID && !goldCamoFlag;
+					if (goldCamoUnavailable)
+						ImGui::TextDisabled("Gold Camo unlock is unavailable in this game version.");
+					ImGui::BeginDisabled(goldCamoUnavailable);
+					const bool applySelection = ImGui::Button("Apply Individual Selection");
+					ImGui::EndDisabled();
+					if (applySelection)
 					{
 						if (selectedEntry.id == GoldCamoMenuID)
 						{
@@ -3576,6 +3678,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 						ImGui::SameLine();
 						HelpMarker("Gives every entry in this category");
 					}
+					ImGui::EndDisabled();
 					ImGui::PopID();
 
 					align_text(nullptr, TextAlignment::EndTab);
@@ -3586,11 +3689,11 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 				{
 					align_text(nullptr, TextAlignment::BeginTab);
                     align_text("Numpad 9");
-                    if (ImGui::Checkbox("Player Speed", &speed1_Flag)) PlayToggleSound(speed1_Flag);
+                    if (FeatureCheckbox("Player Speed", &speed1_Flag, g_Available.movement)) PlayToggleSound(speed1_Flag);
                     ImGui::SameLine();
                     HelpMarker("Horizontal movement. Snake faces the movement direction. Enable Player Fly separately to float and move vertically. Move the left stick gently for slower movement, or push it farther for faster movement.\n\nKeyboard:\nhold Caps Lock and control direction with mouse\nZ - Speed up\nC - Slow down\n\nController:\nhold Circle (B) and control direction with left stick");
                     align_text("Alt+Numpad 0");
-                    if (ImGui::Checkbox("Player Fly", &playerFly_Flag)) PlayToggleSound(playerFly_Flag);
+                    if (FeatureCheckbox("Player Fly", &playerFly_Flag, g_Available.movement)) PlayToggleSound(playerFly_Flag);
                     ImGui::SameLine();
                     HelpMarker("Float and move vertically. Enable Player Speed separately for horizontal movement.\n\nKeyboard:\nX - Upwards\nY - Downwards\nZ - Speed up\nC - Slow down\n\nController:\nD-pad up - Upwards\nD-pad down - Downwards");
                     if (speed1_Flag || playerFly_Flag)
@@ -3744,7 +3847,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
                     fontManager.FontCombo(dll_handle);
                     fontManager.ColorControls(dll_handle);
                     ImGui::NewLine();
-					ImGui::BeginDisabled(mgsFpsUnlockLoaded);
+					ImGui::BeginDisabled(mgsFpsUnlockLoaded || !g_Available.fpsLimit);
 					if (ImGui::Checkbox("Custom FPS Limit", &customFpsEnabled))
 					{
 						fpsTargetOverride.store(customFpsEnabled ? committedFpsLimit : -1, std::memory_order_relaxed);
@@ -3792,7 +3895,7 @@ static long __stdcall detour_present(IDXGISwapChain* p_swap_chain, UINT sync_int
 				if (ImGui::BeginTabItem("Notes"))
 				{
 					align_text(nullptr, TextAlignment::BeginTabNoHotkeys);
-					ImGui::Text("Select the corresponding checkbox for any player stat (psyche, stress, etc) or item (ration, noodles, etc) to freeze its value");
+					ImGui::TextWrapped("Select the corresponding checkbox for any player stat (psyche, stress, etc) or item (ration, noodles, etc) to freeze its value");
 					align_text(nullptr, TextAlignment::EndTab);
 					ImGui::EndTabItem();
 				}
@@ -3897,22 +4000,27 @@ int WINAPI main()
 
 	void* gameAllocatorTarget = reinterpret_cast<void*>(TRAINER_LOG_BOOL("Supporting signature lookup", FindAob("48 89 5C 24 18 48 89 6C 24 20 56 57 41 57 48 83 EC 60 45 33 FF 49 8B F0")));
 	void* stageRecordLookupTarget = reinterpret_cast<void*>(TRAINER_LOG_BOOL("Supporting signature lookup", FindAob("48 83 EC 28 E8 ?? ?? ?? ?? 48 85 C0 75 05 48 83 C4 28 C3 48 83 C0 14")));
-	if (!gameAllocatorTarget || !stageRecordLookupTarget)
-		return fail();
-	if (TRAINER_LOG_STATUS("MH_CreateHook HookGameAllocator", MH_CreateHook(gameAllocatorTarget, &HookGameAllocator, reinterpret_cast<void**>(&g_OriginalGameAllocator))) != MH_OK) {
-		return fail();
-	}
-	if (TRAINER_LOG_STATUS("MH_CreateHook HookStageRecordLookup", MH_CreateHook(stageRecordLookupTarget, &HookStageRecordLookup,
-		reinterpret_cast<void**>(&g_OriginalStageRecordLookup))) != MH_OK) {
-		return fail();
+	// Only the NPC spawner uses these two hooks: install both or neither.
+	const bool spawnHooksReady = gameAllocatorTarget && stageRecordLookupTarget &&
+		TRAINER_LOG_STATUS("MH_CreateHook HookGameAllocator", MH_CreateHook(gameAllocatorTarget, &HookGameAllocator, reinterpret_cast<void**>(&g_OriginalGameAllocator))) == MH_OK &&
+		TRAINER_LOG_STATUS("MH_CreateHook HookStageRecordLookup", MH_CreateHook(stageRecordLookupTarget, &HookStageRecordLookup,
+			reinterpret_cast<void**>(&g_OriginalStageRecordLookup))) == MH_OK &&
+		TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(gameAllocatorTarget)) == MH_OK &&
+		TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(stageRecordLookupTarget)) == MH_OK;
+	if (!spawnHooksReady)
+	{
+		if (gameAllocatorTarget) MH_RemoveHook(gameAllocatorTarget);
+		if (stageRecordLookupTarget) MH_RemoveHook(stageRecordLookupTarget);
+		g_Available.npcSpawn = false;
 	}
 
-	if (TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(gameAllocatorTarget)) != MH_OK) {
-		return fail();
+	// Keep the saved preference, but don't pace frames without the limiter hooks.
+	if (!g_Available.fpsLimit)
+	{
+		customFpsEnabled = false;
+		fpsTargetOverride.store(-1, std::memory_order_relaxed);
 	}
-	if (TRAINER_LOG_STATUS("MH_EnableHook", MH_EnableHook(stageRecordLookupTarget)) != MH_OK) {
-		return fail();
-	}
+	LogUnavailableFeatures();
 
 	if (TRAINER_LOG_STATUS("MH_CreateHook detour_present", MH_CreateHook(reinterpret_cast<void**>(p_present_target), TrainerRenderGate::Create(reinterpret_cast<void*>(p_present_target), reinterpret_cast<void*>(&detour_present), 3), reinterpret_cast<void**>(&p_present))) != MH_OK) {
 		return fail();
