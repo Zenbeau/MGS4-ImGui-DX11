@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include "TrainerFlight.h"
+#include "NpcSpawn.h"
 #include "globals.h"
 #include "../ext/MinHook/MinHook.h"
 #include <Xinput.h>
@@ -38,6 +39,32 @@ namespace TrainerFlight
     static ContactNormal contactNormal{};
     std::atomic<unsigned long long> blockedVerticalSteps{0};
 
+    static int SweepMotion(uintptr_t motion, const float* from, const float* to, float radius)
+    {
+        return sweep(collisionMask(motion), *reinterpret_cast<uintptr_t*>(motion + 0x168),
+            from, to, radius, *reinterpret_cast<short*>(motion + 6), *reinterpret_cast<int*>(motion));
+    }
+
+    SweepResult SweepSphere(uintptr_t motion, const float (&from)[4], const float (&to)[4],
+        float radius, Contact* contact)
+    {
+        const int count = SweepMotion(motion, from, to, radius);
+        if (count < 0) return SweepResult::Invalid;
+        if (!count) return SweepResult::Clear;
+        if (contact)
+        {
+            const int index = firstHit();
+            if (index < 0) return SweepResult::Invalid;
+            const auto hit = getHit(index);
+            if (!hit) return SweepResult::Invalid;
+            alignas(16) float center[4]{}, surface[16]{};
+            clipHit(hit, from, to, center);
+            contactNormal(motion, surface, hit);
+            *contact = { center[1], surface[1] };
+        }
+        return SweepResult::Blocked;
+    }
+
     static float ResolveVerticalStep(uintptr_t motion, float requested)
     {
         if (requested == 0.0f) return 0.0f;
@@ -51,8 +78,7 @@ namespace TrainerFlight
                 *reinterpret_cast<float*>(motion + 0x10), hoverHeight + end * (halfHeight - radius),
                 *reinterpret_cast<float*>(motion + 0x18), 1.0f };
             alignas(16) float to[4] = {from[0], from[1] + allowed, from[2], 1.0f};
-            const int count = sweep(collisionMask(motion), *reinterpret_cast<uintptr_t*>(motion + 0x168),
-                from, to, radius, *reinterpret_cast<short*>(motion + 6), *reinterpret_cast<int*>(motion));
+            const int count = SweepMotion(motion, from, to, radius);
             if (count <= 0) continue;
             int index = firstHit();
             if (index < 0) { allowed = 0.0f; break; }
@@ -213,9 +239,17 @@ namespace TrainerFlight
         if (player) pCoords = player + 0x10;
         if (inMotion || !motion || motion != player)
         {
+            if (!inMotion && motion && player && motion != player && !stopping.load() && ready.load() &&
+                nativePauseFlags && !*nativePauseFlags && deltaTime > 0.f &&
+                NpcSpawn::GuardVampMotion(motion, deltaTime, originalMotion)) return;
             originalMotion(motion, deltaTime);
             return;
         }
+        // Service spawns on the controlled player's update thread even with
+        // speed and flight disabled. Never run stage scripts during a pause.
+        if (!stopping.load() && ready.load() && nativePauseFlags && !*nativePauseFlags &&
+            nativeClock && nativeClock[0] > 0.0f)
+            NpcSpawn::ProcessQueue(motion);
         const Guard guard = CheckGuard(motion);
         guardReason.store(static_cast<unsigned>(guard));
         // The trainer menu blocks movement commands, but Fly still maintains

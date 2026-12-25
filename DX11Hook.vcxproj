@@ -255,6 +255,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\TrainerFlight.h" />
+    <ClInclude Include="src\NpcSpawn.h" />
     <ClCompile Include="src\TrainerFlight.cpp" />
+    <ClCompile Include="src\NpcSpawn.cpp" />
   </ItemGroup>
 </Project>

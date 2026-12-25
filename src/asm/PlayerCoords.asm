@@ -6,7 +6,7 @@ ALIGN 16
 EXTERN JumpBack7 : QWORD
 EXTERN pCoords : QWORD
 EXTERN controlledPlayerMotion : QWORD
-EXTERN ProcessNpcSpawnQueue : PROC
+EXTERN ProcessPickupNotices : PROC
 
 PlayerCoords PROC
 newmem:
@@ -19,7 +19,7 @@ newmem:
   pop rax
 
   ; This hook runs in the game's player-update thread. Preserve every volatile
-  ; register used by the interrupted function while servicing queued spawns.
+  ; register used by the interrupted function while servicing pickup notices.
   pushfq
   push rax
   push rcx
@@ -35,7 +35,7 @@ newmem:
   movdqu [rsp+50h],xmm3
   movdqu [rsp+60h],xmm4
   movdqu [rsp+70h],xmm5
-  call ProcessNpcSpawnQueue
+  call ProcessPickupNotices
   movdqu xmm0,[rsp+20h]
   movdqu xmm1,[rsp+30h]
   movdqu xmm2,[rsp+40h]

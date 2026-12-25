@@ -179,6 +179,8 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\TrainerFlight.h"><Filter>Header Files</Filter></ClInclude>
+    <ClInclude Include="src\NpcSpawn.h"><Filter>Header Files</Filter></ClInclude>
     <ClCompile Include="src\TrainerFlight.cpp"><Filter>Source Files</Filter></ClCompile>
+    <ClCompile Include="src\NpcSpawn.cpp"><Filter>Source Files</Filter></ClCompile>
   </ItemGroup>
 </Project>
