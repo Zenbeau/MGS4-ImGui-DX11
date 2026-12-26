@@ -10,6 +10,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
+#include <type_traits>
 #include <intrin.h>
 #include <span>
 
@@ -181,19 +183,233 @@ static void Remember(NpcProgramId program, uint32_t identity, uintptr_t body)
 		*reinterpret_cast<const uintptr_t*>(body), identity, program };
 }
 
-static bool IsReadableCommittedAddress(uintptr_t address)
+static bool IsReadableRange(uintptr_t address, size_t size)
 {
-	MEMORY_BASIC_INFORMATION memoryInfo{};
-	if (!VirtualQuery(reinterpret_cast<void*>(address), &memoryInfo, sizeof(memoryInfo)) ||
-		memoryInfo.State != MEM_COMMIT || (memoryInfo.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+	if (!address || !size || size > UINTPTR_MAX - address) return false;
+	const auto end = address + size;
+	while (address < end)
 	{
+		MEMORY_BASIC_INFORMATION info{};
+		if (!VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) || info.State != MEM_COMMIT ||
+			(info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+			!(info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+				PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return false;
+		const auto next = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+		if (next <= address) return false;
+		address = next;
+	}
+	return true;
+}
+
+static bool IsReadableCommittedAddress(uintptr_t address) { return IsReadableRange(address, 1); }
+
+namespace Compatibility
+{
+	// Set once during installation. UI and gameplay consume the same immutable result.
+	static const char* const NotInstalled = "NPC spawner unavailable. Check the movement hook and trainer log.";
+	static const char* coreIssue = NotInstalled;
+	static const char* issues[IM_ARRAYSIZE(g_NpcDefinitions)]{};
+	static const char* changedBuild{};
+	static uintptr_t codeBegin{}, codeEnd{}, imageEnd{};
+	static const char* missing{};
+
+	static const char* Issue(NpcProgramId id)
+	{
+		if (coreIssue) return coreIssue;
+		for (size_t i = 0; i < IM_ARRAYSIZE(g_NpcDefinitions); ++i)
+			if (g_NpcDefinitions[i].programId == id) return issues[i];
+		return "Unregistered NPC profile.";
+	}
+
+	// Detect data-only/relinked builds as well as changed PE metadata. Hash the
+	// file, since the loaded image contains relocations and active trainer hooks.
+	static uint64_t FileFingerprint()
+	{
+		wchar_t path[1024]{};
+		const auto length = GetModuleFileNameW(nullptr, path, _countof(path));
+		if (!length || length >= _countof(path)) return 0;
+		const auto file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+		if (file == INVALID_HANDLE_VALUE) return 0;
+		uint64_t hash = 14695981039346656037ull;
+		uint8_t buffer[32768];
+		DWORD n{};
+		for (;;)
+		{
+			if (!ReadFile(file, buffer, sizeof(buffer), &n, nullptr)) { hash = 0; break; }
+			if (!n) break;
+			for (DWORD i = 0; i < n; ++i) hash = (hash ^ buffer[i]) * 1099511628211ull;
+		}
+		CloseHandle(file);
+		return hash;
+	}
+
+	static bool InspectGame()
+	{
+		if (!IsReadableRange(moduleBase, sizeof(IMAGE_DOS_HEADER))) return false;
+		const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(moduleBase);
+		if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;
+		const auto pe = reinterpret_cast<const IMAGE_NT_HEADERS64*>(moduleBase + dos->e_lfanew);
+		if (!IsReadableRange(reinterpret_cast<uintptr_t>(pe), sizeof(*pe)) ||
+			pe->Signature != IMAGE_NT_SIGNATURE || pe->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+		imageEnd = moduleBase + pe->OptionalHeader.SizeOfImage;
+		const auto sections = IMAGE_FIRST_SECTION(pe);
+		if (!IsReadableRange(reinterpret_cast<uintptr_t>(sections), sizeof(*sections) * pe->FileHeader.NumberOfSections)) return false;
+		for (WORD i = 0; i < pe->FileHeader.NumberOfSections; ++i)
+		{
+			if (std::memcmp(sections[i].Name, ".text", 6)) continue;
+			codeBegin = moduleBase + sections[i].VirtualAddress;
+			codeEnd = codeBegin + sections[i].Misc.VirtualSize;
+			if (codeBegin >= codeEnd || codeEnd > imageEnd || !IsReadableRange(codeBegin, codeEnd-codeBegin)) return false;
+			const auto hash = FileFingerprint();
+			if (!hash) changedBuild = "Game file could not be verified.";
+			else if (hash != 0x987B76B61EE01953ull || pe->FileHeader.TimeDateStamp != 0x6AE07392 ||
+				pe->OptionalHeader.SizeOfImage != 0x23AA6000) changedBuild = "Game executable differs from the tested build.";
+			TrainerLog::Write("NPC executable fingerprint=%016llX timestamp=%08X size=%u %s", hash,
+				pe->FileHeader.TimeDateStamp, pe->OptionalHeader.SizeOfImage, changedBuild ? changedBuild : "verified");
+			return true;
+		}
 		return false;
 	}
 
-	const DWORD protection = memoryInfo.Protect & 0xFF;
-	return protection == PAGE_READONLY || protection == PAGE_READWRITE || protection == PAGE_WRITECOPY ||
-		protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE ||
-		protection == PAGE_EXECUTE_WRITECOPY;
+	static bool Code(uintptr_t address) { return address >= codeBegin && address < codeEnd; }
+	static bool Data(uintptr_t address, size_t size = sizeof(uintptr_t))
+	{
+		return address >= moduleBase && !Code(address) && address < imageEnd &&
+			size <= imageEnd - address && IsReadableRange(address, size);
+	}
+
+	static bool Check(const char* label, bool valid)
+	{
+		TrainerLog::Write("NPC check [%s] %s", label, valid ? "OK" : "FAILED");
+		if (!valid && !missing) missing = label;
+		return valid;
+	}
+
+	static uintptr_t Signature(const char* label, const char* pattern)
+	{
+		const auto hit = FindAob(pattern); // Only a single .text match is accepted.
+		return Check(label, Code(hit)) ? hit : 0;
+	}
+
+	// Optimized x64 functions may split into multiple unwind records. Walk
+	// UNW_FLAG_CHAININFO to compare the parent routines, not adjacent ranges.
+	static uintptr_t FunctionRoot(uintptr_t site)
+	{
+		if (!Code(site)) return 0;
+		DWORD64 base{};
+		auto fn = RtlLookupFunctionEntry(site, &base, nullptr);
+		for (unsigned depth = 0; fn && base == moduleBase && depth < 16; ++depth)
+		{
+			const auto root = base + fn->BeginAddress;
+			const auto info = base + fn->UnwindData;
+			if (!Code(root) || !Data(info, 4)) return 0;
+			const auto header = reinterpret_cast<const uint8_t*>(info);
+			if (!((header[0] >> 3) & UNW_FLAG_CHAININFO)) return root;
+			const auto parent = info + 4 + 2 * ((header[2] + 1u) & ~1u);
+			if (!Data(parent, sizeof(RUNTIME_FUNCTION))) return 0;
+			fn = reinterpret_cast<PRUNTIME_FUNCTION>(parent);
+		}
+		return 0;
+	}
+
+	static bool Together(uintptr_t a, uintptr_t b)
+	{
+		const auto root = FunctionRoot(a);
+		return root && root == FunctionRoot(b);
+	}
+
+	// Some routines have near-identical siblings. Only accept one match
+	// inside the previously identified x64 function. -1 marks a wildcard.
+	static uintptr_t LocalSignature(const char* label, uintptr_t anchor, std::initializer_list<int> pattern)
+	{
+		DWORD64 base{};
+		const auto fn = Code(anchor) ? RtlLookupFunctionEntry(anchor, &base, nullptr) : nullptr;
+		uintptr_t found{};
+		if (fn && base == moduleBase && Code(base + fn->BeginAddress) && Code(base + fn->EndAddress - 1) &&
+			fn->EndAddress > fn->BeginAddress && pattern.size() && pattern.size() <= fn->EndAddress - fn->BeginAddress)
+		{
+			const auto last = base + fn->EndAddress - pattern.size();
+			for (auto p = base + fn->BeginAddress; p <= last; ++p)
+			{
+				const auto bytes = reinterpret_cast<const uint8_t*>(p);
+				if (!std::equal(pattern.begin(), pattern.end(), bytes,
+					[](int want, uint8_t byte) { return want == -1 || want == byte; })) continue;
+				if (found) { found = 0; break; }
+				found = p;
+			}
+		}
+		return Check(label, found != 0) ? found : 0;
+	}
+
+	// Accept only aligned, bounded field displacements in a matched instruction.
+	static bool Field(uintptr_t instruction, size_t at, uint32_t& field, uint32_t low, uint32_t high, unsigned alignment = 8)
+	{
+		if (!Code(instruction) || codeEnd - instruction < at + 4) return false;
+		uint32_t value{};
+		std::memcpy(&value, reinterpret_cast<const void*>(instruction + at), sizeof(value));
+		if (value < low || value > high || value % alignment) return false;
+		field = value;
+		return true;
+	}
+}
+// Validate a complete dependency group before creating its first hook.
+// A failed group rolls back only the hooks it owns, never a working sibling.
+class HookGroup
+{
+	struct Entry { void* target; void* detour; void** original; };
+	std::array<Entry, 8> entries{};
+	size_t count{};
+public:
+	bool Add(void* target, void* detour, void** original)
+	{
+		if (!Compatibility::Code(reinterpret_cast<uintptr_t>(target)) || count == entries.size()) return false;
+		entries[count++] = {target, detour, original};
+		return true;
+	}
+	bool Commit(const char* name)
+	{
+		size_t created = 0, enabled = 0;
+		MH_STATUS result = MH_OK;
+		for (; created < count; ++created)
+		{
+			const auto& h = entries[created];
+			result = MH_CreateHook(h.target, h.detour, h.original);
+			if (result != MH_OK) break;
+		}
+		if (created == count)
+		{
+			for (; enabled < count; ++enabled)
+			{
+				result = MH_EnableHook(entries[enabled].target);
+				if (result != MH_OK) break;
+			}
+		}
+		if (enabled == count) return true;
+		TrainerLog::Write("NPC hooks [%s] create=%zu enabled=%zu status=%d", name, created, enabled, int(result));
+		while (created)
+		{
+			const auto& h = entries[--created];
+			const auto removed = MH_RemoveHook(h.target);
+			if (removed != MH_OK) TrainerLog::Write("NPC rollback [%s] status=%d", name, int(removed));
+		}
+		return false;
+	}
+};
+
+using Compatibility::Signature;
+using Compatibility::Field;
+using Compatibility::Data;
+using Compatibility::Code;
+using Compatibility::Together;
+
+namespace Layout
+{
+	static uint32_t octopusStats{}, beautyStats{}, vampStats{}, ravenStats{}, wolfStats{}, mantisStats{};
+	static uint32_t beautyMode{}, beautyHud{}, beautyTimer{};
+	static uint32_t mantisRig{}, mantisArms{}, mantisDolls{}, mantisEvents{};
+	static uint32_t equipmentContext{}, patrolFlags{}, soldierStats{};
+	static uint32_t squad{}, navigation{}, ravenFlags{};
 }
 
 struct ProcedureTable
@@ -205,24 +421,6 @@ struct ProcedureTable
 };
 static const ProcedureTable* procedures{};
 
-// The dispatcher trusts command lengths and hashes. Require the exact
-// native encounter commands before editing operands in our private copy.
-static const uint8_t* Procedure(unsigned proc, size_t& length)
-{
-	const auto& table = *procedures;
-	if (!proc || !table.offsets || !table.code || proc >= table.count ||
-		!IsReadableCommittedAddress(reinterpret_cast<uintptr_t>(table.offsets + proc)))
-		return nullptr;
-	const auto start = (table.offsets[proc - 1] & 0xFFFFFFu);
-	const auto end = table.offsets[proc] & 0xFFFFFFu;
-	if (start >= end || table.code + end > table.end ||
-		!IsReadableCommittedAddress(reinterpret_cast<uintptr_t>(table.code + start)) ||
-		!IsReadableCommittedAddress(reinterpret_cast<uintptr_t>(table.code + end - 1)))
-		return nullptr;
-	length = end - start;
-	return table.code + start;
-}
-
 static uint32_t Hash(const uint8_t* data, size_t size)
 {
 	uint32_t hash = 2166136261u;
@@ -231,12 +429,137 @@ static uint32_t Hash(const uint8_t* data, size_t size)
 	return hash;
 }
 
-static const uint8_t* Block(unsigned proc, size_t offset, size_t size, uint32_t expected)
+// Resolve scripts independently in the preview and game threads. Never cache
+// pointers across a load. Procedure IDs are 1-based, with 24-bit offsets
+// and no entry for the end of the last procedure.
+struct StageScript
 {
-	size_t length{};
-	const auto code = Procedure(proc, length);
-	if (!code || offset > length || size > length - offset) return nullptr;
-	return Hash(code + offset, size) == expected ? code + offset : nullptr;
+	ProcedureTable table{};
+	size_t size{};
+	bool Read()
+	{
+		if (!procedures || !IsReadableRange(reinterpret_cast<uintptr_t>(procedures), sizeof(table))) return false;
+		table = *procedures;
+		const auto base = reinterpret_cast<uintptr_t>(table.code);
+		const auto end = reinterpret_cast<uintptr_t>(table.end);
+		if (!table.offsets || !base || end <= base || end - base > 0x1000000 ||
+			!table.count || table.count > 0x7FFF ||
+			!IsReadableRange(reinterpret_cast<uintptr_t>(table.offsets), table.count * sizeof(uint32_t)) ||
+			!IsReadableRange(base, end - base)) return false;
+		size = end - base;
+		for (unsigned i = 0; i < table.count; ++i)
+			if (Offset(i) > Offset(i + 1)) return false;
+		return true;
+	}
+
+	size_t Offset(unsigned i) const { return i == table.count ? size : table.offsets[i] & 0xFFFFFFu; }
+	std::span<const uint8_t> Procedure(unsigned proc) const
+	{
+		if (!proc || proc > table.count) return {};
+		const auto start = Offset(proc - 1), end = Offset(proc);
+		if (end <= start || end > size) return {};
+		return {table.code + start, end - start};
+	}
+
+	// Look for a typed GCL ID inside a single procedure, then verify the
+	// complete block before copying any operands. Refuse duplicate matches,
+	// including duplicates of the original at its old location.
+	template<class Validate>
+	const uint8_t* Find(uint32_t id, size_t key, size_t length, Validate valid) const
+	{
+		if (length < 4 || key > length - 4) return nullptr;
+		const uint8_t tag[] = { 6, uint8_t(id), uint8_t(id >> 8), uint8_t(id >> 16) };
+		const uint8_t* found = nullptr;
+		unsigned candidates = 0;
+		for (unsigned proc = 1; proc <= table.count; ++proc)
+		{
+			const auto bytes = Procedure(proc);
+			if (bytes.size() < length) continue;
+			// The type tag is common. Search on the first ID byte.
+			const auto start = bytes.data() + key + 1;
+			const auto limit = start + (bytes.size() - length) + 1;
+			for (auto next = start; next < limit;)
+			{
+				const auto hit = static_cast<const uint8_t*>(std::memchr(next, tag[1], limit - next));
+				if (!hit) break;
+				next = hit + 1;
+				const auto p = hit - 1;
+				if (std::memcmp(p, tag, sizeof(tag))) continue;
+				if (++candidates > 256) return nullptr;
+				if (!valid(p - key)) continue;
+				if (found) return nullptr;
+				found = p - key;
+			}
+		}
+		return found;
+	}
+
+	const uint8_t* Block(uint32_t id, size_t length, uint32_t hash, size_t key = 6) const
+	{
+		return Find(id, key, length, [=](const uint8_t* p) { return Hash(p, length) == hash; });
+	}
+
+	// Wolf has a unique run of seven empty procedures. An arbitrary empty
+	// procedure is not a sufficient match for the replacement callbacks.
+	uint16_t WolfNoop() const
+	{
+		unsigned run = 0;
+		uint16_t first = 0;
+		for (unsigned i = 1; i <= table.count; ++i)
+		{
+			const auto p = Procedure(i);
+			run = p.size() == 2 && p[0] == 0x81 && !p[1] ? run + 1 : 0;
+			if (run < 7) continue;
+			if (first) return 0;
+			first = static_cast<uint16_t>(i - 6);
+		}
+		return first;
+	}
+};
+
+struct BossCommands
+{
+	const uint8_t* create{};
+	const uint8_t* actions{};
+	uint16_t noop{};
+};
+
+static const char* ResolveBossCommands(NpcProgramId profile, BossCommands& result)
+{
+	// IDs are stable across procedure renumbering. Sizes and hashes protect
+	// the per-profile operand offsets used by the private command builders.
+	struct Command { NpcProgramId program; unsigned length; uint32_t hash; unsigned key = 6; };
+	static constexpr Command commands[] = {
+		{NpcProgramId::LaughingOctopusBeast, 0xC30, 0x75196E42},
+		{NpcProgramId::LaughingOctopusBeauty, 0x6B, 0xC142E954},
+		{NpcProgramId::RagingRavenBeast, 0xD5, 0x8627075A},
+		{NpcProgramId::RagingRavenBeauty, 0x5E, 0x364A9CC4},
+		{NpcProgramId::CryingWolfBeast, 0x72B, 0x84DDFC52, 7},
+		{NpcProgramId::CryingWolfBeauty, 0x69, 0x8B761FB9},
+		{NpcProgramId::Vamp, 0x43, 0x4B4A968B},
+		{NpcProgramId::ScreamingMantisBeast, 62, 0x42426C3F},
+		{NpcProgramId::ScreamingMantisBeauty, 0x57, 0xF61E75F0},
+	};
+	StageScript script;
+	if (!script.Read()) return "Stage procedure table unavailable or invalid.";
+	for (const auto& cmd : commands)
+	{
+		if (cmd.program != profile) continue;
+		result.create = script.Block(static_cast<uint32_t>(profile), cmd.length, cmd.hash, cmd.key);
+		if (!result.create) return "Boss spawn command missing, changed or ambiguous.";
+		if (profile == NpcProgramId::LaughingOctopusBeast)
+		{
+			result.actions = script.Block(0x3338D0, 0xA3, 0x29458E0C, 8);
+			if (!result.actions) return "Octopus action script missing, changed or ambiguous.";
+		}
+		if (profile == NpcProgramId::CryingWolfBeast)
+		{
+			result.noop = script.WolfNoop();
+			if (!result.noop) return "Wolf callback procedures missing or ambiguous.";
+		}
+		return nullptr;
+	}
+	return "No verified stage command for this NPC.";
 }
 
 namespace Boss { struct Point; }
@@ -383,46 +706,47 @@ namespace Boss
 			*stageActor = owner;
 	}
 
-	static bool Install()
+	static bool InstallGclState()
 	{
-		// Resolve the slot from the factory's final write and the identity from
-		// its read immediately after the 0x26B60 allocation size is selected.
-		const auto store = FindAob("48 8B 6C 24 30 48 89 1D ?? ?? ?? ?? 48 8B 5C 24 48 48 83 C4 20 5F C3");
-		const auto identity = FindAob("BA 60 6B 02 00 48 89 74 24 38 4C 89 74 24 40 44 8B 35 ?? ?? ?? ?? 41 8D 48 FF");
-		const auto ctor = FindAob("48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 90 48 8D 05 ?? ?? ?? ?? 48 89 03 33 FF 48 89 BB B0 42 00 00 48 89 BB B8 42 00 00");
-		const auto entries = FindAob("44 89 40 1C 4C 8D 35 ?? ?? ?? ?? 48 89 48 60 33 C0");
-		const auto result = FindAob("48 63 8C 24 D0 00 00 00 48 03 CB 89 05 ?? ?? ?? ?? 48 85 C9 0F 85");
-		const auto cleanup = FindAob("40 53 48 83 EC 20 48 8B D9 48 8B 89 90 00 00 00 48 85 C9 74 31 E8 ?? ?? ?? ?? 48 8B 8B 90 00 00 00");
-		attachChild = reinterpret_cast<AttachChild>(FindAob("48 83 EC 28 4C 8B D1 48 85 D2 0F 84 ?? ?? ?? ?? 4C 8B CA 48 B8 FF FF FF FF FF FF 0F 00 4C 23 C8 74 21 49 39 51 30 74 1B"));
-		const auto pool = FindAob("48 89 5C 24 18 48 89 6C 24 20 56 48 83 EC 20 48 8B E9 48 BB 00 00 00 7F 00 00 00 09 48 8B D3 B9 A0 26 01 00");
-		const auto combat = FindAob("48 83 EC 28 8D 82 EB FF DF FF 83 F8 06 77 ?? 4C 8D 15 ?? ?? ?? ?? 45 8B 8C 82 ?? ?? ?? ?? 4D 03 CA 41 FF E1 4C 89 81 90 00 00 00");
-		if (!combat || !attachChild || !pool || std::memcmp(reinterpret_cast<void*>(pool + 0x6C), "\x48\x89\x35", 3))
-			return false;
-		stagePool = reinterpret_cast<const uintptr_t*>(ReassembleRelativeTarget(pool + 0x6C, 3, 7));
-		if (!store || !identity || !ctor || !entries || !result || !cleanup)
-		{
-			TrainerLog::Write("Octopus signatures: owner=%d id=%d ctor=%d registry=%d result=%d cleanup=%d",
-				!!store, !!identity, !!ctor, !!entries, !!result, !!cleanup);
-			return false;
-		}
-		stageActor = reinterpret_cast<uintptr_t*>(ReassembleRelativeTarget(store + 5, 3, 7));
-		currentIdentity = reinterpret_cast<uint32_t*>(ReassembleRelativeTarget(identity + 15, 3, 7));
-		vtable = ReassembleRelativeTarget(ctor + 13, 3, 7);
-		registry = reinterpret_cast<const RegistryEntry*>(ReassembleRelativeTarget(entries + 4, 3, 7));
+		// The shared identity is written by GCL_CreateNamedActor, independent of any boss.
+		const auto identity = Signature("GCL.identity", "89 05 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B F0 E8 ?? ?? ?? ?? 8B C8 E8 ?? ?? ?? ?? FF D7 48 83 F8 02 72 ?? 44 8B C5");
+		const auto result = Signature("GCL.result", "48 63 8C 24 D0 00 00 00 48 03 CB 89 05 ?? ?? ?? ?? 48 85 C9 0F 85");
+		if (!identity || !result) return false;
+		currentIdentity = reinterpret_cast<uint32_t*>(ReassembleRelativeTarget(identity, 2, 6));
 		gclResult = reinterpret_cast<uint32_t*>(ReassembleRelativeTarget(result + 11, 2, 6));
+		return currentIdentity != gclResult && Data(reinterpret_cast<uintptr_t>(currentIdentity), 4) &&
+			Data(reinterpret_cast<uintptr_t>(gclResult), 4);
+	}
+
+	static bool InstallRegistry()
+	{
+		const auto entries = Signature("Boss.registry", "44 89 40 1C 4C 8D 35 ?? ?? ?? ?? 48 89 48 60 33 C0");
+		attachChild = reinterpret_cast<AttachChild>(Signature("Boss.attachChild", "48 83 EC 28 4C 8B D1 48 85 D2 0F 84 ?? ?? ?? ?? 4C 8B CA 48 B8 FF FF FF FF FF FF 0F 00 4C 23 C8 74 21 49 39 51 30 74 1B"));
+		if (!entries || !attachChild) return false;
+		registry = reinterpret_cast<const RegistryEntry*>(ReassembleRelativeTarget(entries + 4, 3, 7));
+		return Data(reinterpret_cast<uintptr_t>(registry), RegistrySize * sizeof(RegistryEntry));
+	}
+
+	static bool InstallOctopus(HookGroup& hooks)
+	{
+		const auto store = Signature("Octopus.owner", "48 8B 6C 24 30 48 89 1D ?? ?? ?? ?? 48 8B 5C 24 48 48 83 C4 20 5F C3");
+		const auto ctor = Signature("Octopus.constructor", "48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 90 48 8D 05 ?? ?? ?? ?? 48 89 03 33 FF 48 89 BB B0 42 00 00 48 89 BB B8 42 00 00");
+		const auto cleanup = Signature("Octopus.destroy", "40 53 48 83 EC 20 48 8B D9 48 8B 89 90 00 00 00 48 85 C9 74 31 E8 ?? ?? ?? ?? 48 8B 8B 90 00 00 00");
+		const auto pool = Signature("Octopus.pool", "48 89 5C 24 18 48 89 6C 24 20 56 48 83 EC 20 48 8B E9 48 BB 00 00 00 7F 00 00 00 09 48 8B D3 B9 A0 26 01 00");
+		const auto combat = Signature("Octopus.combat", "48 83 EC 28 8D 82 EB FF DF FF 83 F8 06 77 ?? 4C 8D 15 ?? ?? ?? ?? 45 8B 8C 82 ?? ?? ?? ?? 4D 03 CA 41 FF E1 4C 89 81 90 00 00 00");
+		const auto slot = Signature("Octopus.poolOwner", "48 8D 9E 90 00 00 00 BF 20 00 00 00 48 89 35 ?? ?? ?? ?? 48 8B D5 48 8B CB E8");
+		if (!combat || !Together(pool, slot) || !store || !ctor || !cleanup) return false;
+		stagePool = reinterpret_cast<const uintptr_t*>(ReassembleRelativeTarget(slot + 12, 3, 7));
+		stageActor = reinterpret_cast<uintptr_t*>(ReassembleRelativeTarget(store + 5, 3, 7));
+		vtable = ReassembleRelativeTarget(ctor + 13, 3, 7);
+		if (!Data(reinterpret_cast<uintptr_t>(stagePool)) || !Data(reinterpret_cast<uintptr_t>(stageActor)) ||
+			!Data(vtable)) return false;
 		auto target = reinterpret_cast<void*>(cleanup);
 		auto poolTarget = reinterpret_cast<void*>(pool);
 		auto combatTarget = reinterpret_cast<void*>(combat);
-		if (MH_CreateHook(target, &DestroyActor, reinterpret_cast<void**>(&originalDestroy)) != MH_OK)
-			return false;
-		if (MH_CreateHook(poolTarget, &CreateStagePool, reinterpret_cast<void**>(&originalCreatePool)) == MH_OK &&
-			MH_CreateHook(combatTarget, &HandleCombatMessage, reinterpret_cast<void**>(&originalCombatMessage)) == MH_OK &&
-			MH_EnableHook(combatTarget) == MH_OK && MH_EnableHook(poolTarget) == MH_OK && MH_EnableHook(target) == MH_OK)
-			return true;
-		MH_RemoveHook(target);
-		if (originalCreatePool) MH_RemoveHook(poolTarget);
-		if (originalCombatMessage) MH_RemoveHook(combatTarget);
-		return false;
+		return hooks.Add(combatTarget, &HandleCombatMessage, reinterpret_cast<void**>(&originalCombatMessage)) &&
+			hooks.Add(poolTarget, &CreateStagePool, reinterpret_cast<void**>(&originalCreatePool)) &&
+			hooks.Add(target, &DestroyActor, reinterpret_cast<void**>(&originalDestroy));
 	}
 
 	// The Beauty factory creates a global countdown and a boss health bar.
@@ -434,28 +758,30 @@ namespace Boss
 			*reinterpret_cast<const uint32_t*>(body + 0x18) != creatingBeauty)
 			return originalCreateHud(body, label);
 		const auto handle = *reinterpret_cast<const uint64_t*>(body + 0x10);
-		*reinterpret_cast<uint64_t*>(body + 0x49F0) = handle ^ (1ULL << 63);
-		*reinterpret_cast<uint64_t*>(body + 0x49F8) = 0;
+		*reinterpret_cast<uint64_t*>(body + Layout::beautyHud) = handle ^ (1ULL << 63);
+		*reinterpret_cast<uint64_t*>(body + Layout::beautyTimer) = 0;
 		return true;
 	}
 
-	static bool InstallBeauty()
+	static bool InstallBeauty(HookGroup& hooks)
 	{
-		const auto mantisCtor = FindAob("48 8D 05 ?? ?? ?? ?? 48 89 06 4D 8B CE 48 89 9E 10 4A 00 00 BA 0A 30 77 00 48 89 9E 18 4A 00 00 41 B8 43 30 41 00");
+		const auto mantisCtor = Signature("MantisBeauty.constructor", "48 8D 05 ?? ?? ?? ?? 48 89 06 4D 8B CE 48 89 9E 10 4A 00 00 BA 0A 30 77 00 48 89 9E 18 4A 00 00 41 B8 43 30 41 00");
 		if (mantisCtor) mantisBeautyVtable = ReassembleRelativeTarget(mantisCtor, 3, 7);
-		const auto wolfCtor = FindAob("48 8D 05 ?? ?? ?? ?? 48 89 06 4D 8B CE 48 89 9E 10 4A 00 00 BA 13 31 67 00 48 89 9E 18 4A 00 00 41 B8 43 30 41 00");
+		const auto wolfCtor = Signature("WolfBeauty.constructor", "48 8D 05 ?? ?? ?? ?? 48 89 06 4D 8B CE 48 89 9E 10 4A 00 00 BA 13 31 67 00 48 89 9E 18 4A 00 00 41 B8 43 30 41 00");
 		if (wolfCtor) wolfBeautyVtable = ReassembleRelativeTarget(wolfCtor, 3, 7);
-		const auto ravenCtor = FindAob("48 8D 05 ?? ?? ?? ?? 49 89 06 45 33 FF 4D 89 BE 38 4A 00 00 4D 89 BE 40 4A 00 00");
+		const auto ravenCtor = Signature("RavenBeauty.constructor", "48 8D 05 ?? ?? ?? ?? 49 89 06 45 33 FF 4D 89 BE 38 4A 00 00 4D 89 BE 40 4A 00 00");
 		if (ravenCtor) ravenBeautyVtable = ReassembleRelativeTarget(ravenCtor, 3, 7);
-		const auto ctor = FindAob("48 8D 05 ?? ?? ?? ?? 49 89 06 45 33 FF 4D 89 BE 20 4A 00 00 4D 89 BE 28 4A 00 00");
-		auto hud = reinterpret_cast<void*>(FindAob("40 53 48 83 EC 20 48 8B 81 50 47 00 00 48 8B D9 4C 8B C2 8B 90 20 03 00 00 8B 88 18 03 00 00 E8 ?? ?? ?? ?? 83 BB 50 48 00 00 FF"));
-		if (!ctor || !hud) return false;
-		beautyVtable = ReassembleRelativeTarget(ctor, 3, 7);
-		if (MH_CreateHook(hud, &CreateBeautyHud, reinterpret_cast<void**>(&originalCreateHud)) != MH_OK)
-			return false;
-		if (MH_EnableHook(hud) == MH_OK) return true;
-		MH_RemoveHook(hud);
-		return false;
+		const auto ctor = Signature("OctopusBeauty.constructor", "48 8D 05 ?? ?? ?? ?? 49 89 06 45 33 FF 4D 89 BE 20 4A 00 00 4D 89 BE 28 4A 00 00");
+		auto hud = reinterpret_cast<void*>(Signature("Beauty.hud", "40 53 48 83 EC 20 48 8B 81 ?? ?? 00 00 48 8B D9 4C 8B C2 8B 90 20 03 00 00 8B 88 18 03 00 00 E8 ?? ?? ?? ?? 83 BB ?? ?? 00 00 FF 48 89 83 ?? ?? 00 00 74 ?? 48 C7 83 ?? ?? 00 00 00 00 00 00"));
+		if (ctor) beautyVtable = ReassembleRelativeTarget(ctor, 3, 7);
+		const auto start = reinterpret_cast<uintptr_t>(hud);
+		if (!Field(start, 9, Layout::beautyStats, 0x4600, 0x4800) ||
+			!Field(start, 38, Layout::beautyMode, 0x4700, 0x4900, 4) ||
+			!Field(start, 46, Layout::beautyHud, 0x4800, 0x49F8) ||
+			!Field(start, 55, Layout::beautyTimer, 0x4800, 0x49F8) ||
+			Layout::beautyTimer != Layout::beautyHud + 8 || Layout::beautyMode <= Layout::beautyStats ||
+			Layout::beautyHud <= Layout::beautyMode) return false;
+		return hooks.Add(hud, &CreateBeautyHud, reinterpret_cast<void**>(&originalCreateHud));
 	}
 
 	static uint32_t OriginalId(uint32_t program)
@@ -476,7 +802,7 @@ namespace Boss
 		if (program == WolfBeautyProgram) return wolfBeautyVtable;
 		if (program == RavenBeautyProgram) return ravenBeautyVtable;
 		if (program == RavenProgram) return ravenVtable;
-		return program == VampProgram ? vampVtable : program == BeautyProgram ? beautyVtable : vtable;
+		return program == VampProgram ? vampVtable : program == BeautyProgram ? beautyVtable : program == Program ? vtable : 0;
 	}
 
 	static uintptr_t Body(uintptr_t node, uint32_t identity, uint32_t program)
@@ -625,59 +951,55 @@ namespace Boss
 
 	static bool ResolveRenderSlots()
 	{
-		const auto slots = FindAob("80 3D ?? ?? ?? ?? 00 48 8D 05 ?? ?? ?? ?? 8B F1 48 8B FA B9 FF FF 00 00 75 ?? 4C 8B C0 41 B9 FF 03 00 00");
+		const auto slots = Signature("Render.slots", "80 3D ?? ?? ?? ?? 00 48 8D 05 ?? ?? ?? ?? 8B F1 48 8B FA B9 FF FF 00 00 75 ?? 4C 8B C0 41 B9 FF 03 00 00");
 		if (!slots) return false;
 		const auto first = ReassembleRelativeTarget(slots + 7, 3, 7);
 		const auto initialized = ReassembleRelativeTarget(slots, 2, 7);
-		if (!first || initialized != first + 0x5FDC || !IsReadableCommittedAddress(first) ||
+		if (!Data(first, 0x5FDD) || initialized != first + 0x5FDC ||
 			!IsReadableCommittedAddress(initialized)) return false;
 		firstSlot = reinterpret_cast<const volatile RenderSlot*>(first);
 		slotsInitialized = reinterpret_cast<const volatile uint8_t*>(initialized);
 		return true;
 	}
 
-	static bool InstallFragmentGuard()
+	static bool InstallFragmentGuard(HookGroup& hooks)
 	{
-		const auto call = FindAob("E8 ?? ?? ?? ?? 0F 28 05 ?? ?? ?? ?? 48 8D 95 20 01 00 00 48 8B C8 0F 29 85 20 01 00 00 E8 ?? ?? ?? ?? 48 83 C3 04 48 83 FB 08");
+		const auto call = Signature("Render.fragment", "E8 ?? ?? ?? ?? 0F 28 05 ?? ?? ?? ?? 48 8D 95 20 01 00 00 48 8B C8 0F 29 85 20 01 00 00 E8 ?? ?? ?? ?? 48 83 C3 04 48 83 FB 08");
 		if (!call) return false;
 		const auto thunk = ReassembleRelativeTarget(call, 1, 5);
-		if (!thunk ||
+		if (!Code(thunk) ||
 			*reinterpret_cast<const uint8_t*>(thunk) != 0xE9) return false;
 		auto target = reinterpret_cast<void*>(ReassembleRelativeTarget(thunk, 1, 5));
-		if (!target || MH_CreateHook(target, &CreateFragmentEmitter, reinterpret_cast<void**>(&originalCreateFragment)) != MH_OK)
-			return false;
 		gravelReturn = call + 5;
-		if (MH_EnableHook(target) == MH_OK) return true;
-		MH_RemoveHook(target);
-		return false;
+		return hooks.Add(target, &CreateFragmentEmitter, reinterpret_cast<void**>(&originalCreateFragment));
 	}
 
-	static bool InstallBossBar()
+	static bool InstallBossBar(HookGroup& hooks)
 	{
-		const auto barCall = FindAob("4C 8D 05 ?? ?? ?? ?? 8B 90 20 03 00 00 8B 88 18 03 00 00 E8 ?? ?? ?? ?? 48 89 87 70 46 00 00 48 85 C0 74 08 48 8B C8");
+		const auto barCall = Signature("Boss.bar", "4C 8D 05 ?? ?? ?? ?? 8B 90 20 03 00 00 8B 88 18 03 00 00 E8 ?? ?? ?? ?? 48 89 87 70 46 00 00 48 85 C0 74 08 48 8B C8");
 		if (!barCall) return false;
 		auto bar = reinterpret_cast<void*>(ReassembleRelativeTarget(barCall + 19, 1, 5));
-		if (MH_CreateHook(bar, &CreateBossBar, reinterpret_cast<void**>(&originalCreateBar)) != MH_OK) return false;
-		if (MH_EnableHook(bar) == MH_OK) return true;
-		MH_RemoveHook(bar);
-		return false;
+		return hooks.Add(bar, &CreateBossBar, reinterpret_cast<void**>(&originalCreateBar));
 	}
 
-	static bool InstallVamp()
+	static bool InstallVamp(HookGroup& hooks)
 	{
-		const auto ctor = FindAob("48 8D 05 ?? ?? ?? ?? 48 89 06 33 ED 89 AE DC 42 00 00 48 8D 8E 18 48 00 00");
-		const auto shared = FindAob("89 2D ?? ?? ?? ?? 48 89 9E 58 46 00 00 89 BE 60 46 00 00 48 89 AE 10 4B 00 00");
-		const auto aura = FindAob("48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 ?? 48 89 5C 24 20 48 B9 FF FF FF FF FF FF 0F 00 48 8B D8");
-		auto cleanup = reinterpret_cast<void*>(FindAob("40 53 48 83 EC 20 48 8B D9 48 8B 89 90 00 00 00 48 85 C9 74 26 E8 96 FE FF FF 48 8B 8B 90 00 00 00 48 85 C9 74 0A"));
+		const auto ctor = Signature("Vamp.constructor", "48 8D 05 ?? ?? ?? ?? 48 89 06 33 ED 89 AE DC 42 00 00 48 8D 8E 18 48 00 00");
+		const auto shared = Signature("Vamp.shared", "89 2D ?? ?? ?? ?? 48 89 9E 58 46 00 00 89 BE 60 46 00 00 48 89 AE 10 4B 00 00");
+		const auto aura = Signature("Vamp.aura", "48 83 EC 28 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 ?? 48 89 5C 24 20 48 B9 FF FF FF FF FF FF 0F 00 48 8B D8 48 23 D9 48 39 43 30 75 ?? 48 8D 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 39 83 D8 20 00 00 75 ?? 48 8B CB");
+		const auto destroyRef = Signature("Vamp.destroy", "4C 8D 0D ?? ?? ?? ?? 48 89 74 24 38 4C 8D 05 ?? ?? ?? ?? 48 8B D7 4C 89 74 24 40 48 8B C8 E8 ?? ?? ?? ?? 48 8B F8 48 85 C0 0F 84 ?? ?? ?? ?? 48 8B 6B 30 45 33 C0 44 8B 35 ?? ?? ?? ?? BA B0 4C 00 00");
+		if (!destroyRef || ReassembleRelativeTarget(destroyRef + 54, 3, 7) != reinterpret_cast<uintptr_t>(currentIdentity)) return false;
+		const auto destroy = ReassembleRelativeTarget(destroyRef, 3, 7);
+		if (!Code(destroy) || std::memcmp(reinterpret_cast<const void*>(destroy),
+			"\x40\x53\x48\x83\xEC\x20\x48\x8B\xD9\x48\x8B\x89\x90\x00\x00\x00", 16)) return false;
+		auto cleanup = reinterpret_cast<void*>(destroy);
 		if (!ctor || !shared || !aura || !cleanup) return false;
 		vampVtable = ReassembleRelativeTarget(ctor, 3, 7);
 		vampShared = reinterpret_cast<uint8_t*>(ReassembleRelativeTarget(shared, 2, 6));
 		vampAura = reinterpret_cast<uint64_t*>(ReassembleRelativeTarget(aura + 4, 3, 7));
-		if (MH_CreateHook(cleanup, &DestroyVamp, reinterpret_cast<void**>(&originalDestroyVamp)) != MH_OK)
-			return false;
-		if (MH_EnableHook(cleanup) == MH_OK) return true;
-		MH_RemoveHook(cleanup);
-		return false;
+		if (!Data(vampVtable) || !Data(reinterpret_cast<uintptr_t>(vampShared)) ||
+			!Data(reinterpret_cast<uintptr_t>(vampAura))) return false;
+		return hooks.Add(cleanup, &DestroyVamp, reinterpret_cast<void**>(&originalDestroyVamp));
 	}
 
 	static uintptr_t ActiveVampBody()
@@ -691,7 +1013,11 @@ namespace Boss
 			*reinterpret_cast<const uint64_t*>(body + 0x10) == *reinterpret_cast<const uint64_t*>(node + 0x30) ? body : 0;
 	}
 
-	static bool VampActive() { return ActiveVampBody() != 0; }
+	static bool VampActive()
+	{
+		const auto body = ActiveVampBody();
+		return body && HasVitals(body, Layout::vampStats, 0x324);
+	}
 
 	static bool AttachVampEffects(uintptr_t node, uintptr_t body)
 	{
@@ -879,7 +1205,7 @@ namespace Boss
 		if (!ravenReady) return 0;
 		const auto node = FindActor(RavenIdentity, RavenProgram);
 		const auto body = Body(node, RavenIdentity, RavenProgram);
-		if (!body || !IsReadableCommittedAddress(body + 0x48CB)) return 0;
+		if (!body || !IsReadableCommittedAddress(body + 0x48CB) || !HasVitals(body, Layout::ravenStats, 0x31C)) return 0;
 		const auto handle = *reinterpret_cast<const uint64_t*>(node + 0x30);
 		const auto manager = *ravenManagerSlot;
 		const auto owner = manager & 0x000FFFFFFFFFFFFFull;
@@ -893,7 +1219,7 @@ namespace Boss
 			*reinterpret_cast<const uint64_t*>(data + 0x30) == handle &&
 			*reinterpret_cast<const uint64_t*>(body + 0x10) == handle &&
 			*reinterpret_cast<const uint64_t*>(body + 0x43F0) &&
-			!(*reinterpret_cast<const uint32_t*>(body + 0x42B8) & 0x30000) ? body : 0;
+			!(*reinterpret_cast<const uint32_t*>(body + Layout::ravenFlags) & 0x30000) ? body : 0;
 	}
 
 	// E9D7F0 finishes the body before asking for the encounter manager.
@@ -924,46 +1250,39 @@ namespace Boss
 		return complete ? 0 : result;
 	}
 
-	static bool InstallRaven()
+	static bool InstallRaven(HookGroup& hooks)
 	{
-		auto group = reinterpret_cast<void*>(FindAob("48 8B C4 48 89 58 20 55 57 41 57 48 8D A8 48 FF FF FF 48 81 EC A0 01 00 00 44 0F 29 40 B8 45 33 FF 44 0F 29 50 98 48 8B D9"));
+		auto group = reinterpret_cast<void*>(Signature("Raven.fragments", "48 8B C4 48 89 58 20 55 57 41 57 48 8D A8 48 FF FF FF 48 81 EC A0 01 00 00 44 0F 29 40 B8 45 33 FF 44 0F 29 50 98 48 8B D9"));
 		if (!group) return false;
-		auto tick = reinterpret_cast<void*>(FindAob("40 57 48 83 EC 30 48 8B F9 0F 29 74 24 20 B9 02 00 00 00 48 89 5C 24 40 0F 28 F1 E8 ?? ?? ?? ?? 0F 28 CE 48 8B CF E8 ?? ?? ?? ?? 0F 28 CE 48 8B CF"));
-		const auto reset = FindAob("48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8D 3D ?? ?? ?? ?? BE 05 00 00 00 48 8D 1D ?? ?? ?? ?? BA 00 01 00 00 48 8B CB");
-		const auto follow = FindAob("8B 05 ?? ?? ?? ?? 48 85 C9 74 17 0F 10 05 ?? ?? ?? ?? 0F 11 01 F2 0F 10 0D ?? ?? ?? ?? F2 0F 11 49 10");
+		auto tick = reinterpret_cast<void*>(Signature("Raven.tick", "40 57 48 83 EC 30 48 8B F9 0F 29 74 24 20 B9 02 00 00 00 48 89 5C 24 40 0F 28 F1 E8 ?? ?? ?? ?? 0F 28 CE 48 8B CF E8 ?? ?? ?? ?? 0F 28 CE 48 8B CF"));
+		const auto reset = Signature("Raven.layerReset", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8D 3D ?? ?? ?? ?? BE 05 00 00 00 48 8D 1D ?? ?? ?? ?? BA 00 01 00 00 48 8B CB");
+		const auto follow = Signature("Raven.followUp", "8B 05 ?? ?? ?? ?? 48 85 C9 74 17 0F 10 05 ?? ?? ?? ?? 0F 11 01 F2 0F 10 0D ?? ?? ?? ?? F2 0F 11 49 10");
 		if (!tick || !reset || !follow) return false;
 		const auto layers = ReassembleRelativeTarget(reset + 27, 3, 7);
 		const auto next = ReassembleRelativeTarget(follow, 2, 6);
-		if (!layers || !next || ReassembleRelativeTarget(reset + 15, 3, 7) != layers + 0x500 ||
+		if (!Data(layers, 0x5E8) || !next || ReassembleRelativeTarget(reset + 15, 3, 7) != layers + 0x500 ||
 			next != layers + 0x5D0 || !IsReadableCommittedAddress(next + 0x17)) return false;
 		ravenLayers = reinterpret_cast<uint8_t*>(layers);
 		ravenFollowUp = reinterpret_cast<uint8_t*>(next);
-		const auto unitCall = FindAob("8B 4F 20 4C 8D 87 70 38 00 00 8B 97 88 38 00 00 81 C1 6F 4A 1B 00 4C 89 B4 24 A8 00 00 00 E8 ?? ?? ?? ?? 48 8B D8 48 85 C0");
-		bindRavenUnit = reinterpret_cast<RavenBind>(FindAob("40 53 48 83 EC 20 48 8B DA E8 ?? ?? ?? ?? 41 B9 01 00 00 00 4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 8B CB 48 83 C4 20 5B E9"));
-		ravenMessage = reinterpret_cast<RavenMessage>(FindAob("48 89 5C 24 08 57 48 83 EC 20 48 8B 99 90 00 00 00 49 8B F8 81 FA 1B 00 08 00 0F 87 ?? ?? ?? ?? 0F 84 ?? ?? ?? ?? 81 C2 FF FF F7 FF"));
+		const auto unitCall = Signature("Raven.createUnit", "8B 4F 20 4C 8D 87 70 38 00 00 8B 97 88 38 00 00 81 C1 6F 4A 1B 00 4C 89 B4 24 A8 00 00 00 E8 ?? ?? ?? ?? 48 8B D8 48 85 C0");
+		bindRavenUnit = reinterpret_cast<RavenBind>(Signature("Raven.bindUnit", "40 53 48 83 EC 20 48 8B DA E8 ?? ?? ?? ?? 41 B9 01 00 00 00 4C 8D 05 ?? ?? ?? ?? 48 8D 15 ?? ?? ?? ?? 48 8B CB 48 83 C4 20 5B E9"));
+		ravenMessage = reinterpret_cast<RavenMessage>(Signature("Raven.message", "48 89 5C 24 08 57 48 83 EC 20 48 8B 99 90 00 00 00 49 8B F8 81 FA 1B 00 08 00 0F 87 ?? ?? ?? ?? 0F 84 ?? ?? ?? ?? 81 C2 FF FF F7 FF"));
 		if (!unitCall || !bindRavenUnit || !ravenMessage || !attachChild) return false;
 		createRavenUnit = reinterpret_cast<RavenUnitFactory>(ReassembleRelativeTarget(unitCall + 30, 1, 5));
-		if (!createRavenUnit) return false;
-		const auto ctor = FindAob("48 89 5C 24 10 48 89 4C 24 08 57 48 83 EC 30 48 8B D9 E8 ?? ?? ?? ?? 90 48 8D 05 ?? ?? ?? ?? 48 89 03 33 FF 48 89 BB F0 43 00 00 48 89 BB E8 44 00 00");
-		const auto manager = FindAob("48 8B 15 ?? ?? ?? ?? 48 85 D2 74 27 48 B8 FF FF FF FF FF FF 0F 00 48 8B CA 48 23 C8 33 C0 48 39 51 30 48 0F 44");
-		const auto call = FindAob("4C 8D 4D DF 44 8B C3 49 8B D7 B9 13 C3 F3 00 E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 8B D0");
-		auto init = reinterpret_cast<void*>(FindAob("48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 68 A1 48 81 EC D8 00 00 00 0F 29 70 A8 0F 29 78 98 48 8B F9"));
+		if (!Code(reinterpret_cast<uintptr_t>(createRavenUnit))) return false;
+		const auto ctor = Signature("Raven.constructor", "48 89 5C 24 10 48 89 4C 24 08 57 48 83 EC 30 48 8B D9 E8 ?? ?? ?? ?? 90 48 8D 05 ?? ?? ?? ?? 48 89 03 33 FF 48 89 BB F0 43 00 00 48 89 BB E8 44 00 00");
+		const auto manager = Signature("Raven.manager", "48 8B 15 ?? ?? ?? ?? 48 85 D2 74 27 48 B8 FF FF FF FF FF FF 0F 00 48 8B CA 48 23 C8 33 C0 48 39 51 30 48 0F 44");
+		const auto call = Signature("Raven.managerFactory", "4C 8D 4D DF 44 8B C3 49 8B D7 B9 13 C3 F3 00 E8 ?? ?? ?? ?? 48 85 C0 0F 84 ?? ?? ?? ?? 48 8B D0");
+		auto init = reinterpret_cast<void*>(Signature("Raven.initialize", "48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 68 A1 48 81 EC D8 00 00 00 0F 29 70 A8 0F 29 78 98 48 8B F9"));
 		if (!ctor || !manager || !call || !init) return false;
 		ravenVtable = ReassembleRelativeTarget(ctor + 24, 3, 7);
 		ravenManagerSlot = reinterpret_cast<const uint64_t*>(ReassembleRelativeTarget(manager, 3, 7));
 		auto create = reinterpret_cast<void*>(ReassembleRelativeTarget(call + 15, 1, 5));
-		if (!ravenVtable || !ravenManagerSlot || !create ||
-			MH_CreateHook(create, &CreateRavenManager, reinterpret_cast<void**>(&originalRavenManager)) != MH_OK) return false;
-		if (MH_CreateHook(init, &InitializeRaven, reinterpret_cast<void**>(&originalRavenInit)) == MH_OK &&
-			MH_CreateHook(tick, &UpdateRaven, reinterpret_cast<void**>(&originalRavenTick)) == MH_OK &&
-			MH_CreateHook(group, &CreateFragmentGroup, reinterpret_cast<void**>(&originalFragmentGroup)) == MH_OK &&
-			MH_EnableHook(create) == MH_OK && MH_EnableHook(init) == MH_OK && MH_EnableHook(tick) == MH_OK &&
-			MH_EnableHook(group) == MH_OK) return true;
-		if (originalFragmentGroup) MH_RemoveHook(group);
-		if (originalRavenTick) MH_RemoveHook(tick);
-		if (originalRavenInit) MH_RemoveHook(init);
-		MH_RemoveHook(create);
-		return false;
+		if (!Data(ravenVtable) || !Data(reinterpret_cast<uintptr_t>(ravenManagerSlot))) return false;
+		return hooks.Add(create, &CreateRavenManager, reinterpret_cast<void**>(&originalRavenManager)) &&
+			hooks.Add(init, &InitializeRaven, reinterpret_cast<void**>(&originalRavenInit)) &&
+			hooks.Add(tick, &UpdateRaven, reinterpret_cast<void**>(&originalRavenTick)) &&
+			hooks.Add(group, &CreateFragmentGroup, reinterpret_cast<void**>(&originalFragmentGroup));
 	}
 
 	// Raven flies with an 800-radius, 1600-half-height capsule. Search above
@@ -1045,8 +1364,9 @@ namespace Boss
 			TrainerLog::Write("Raven spawn blocked freeBuffers=%u registered=%u", before, registered);
 			return NpcSpawnStatus::RenderCapacityLow;
 		}
-		const auto source = Block(344, 0x10B, 0xD5, 0x8627075A);
-		if (!source) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		BossCommands commands{};
+		if (ResolveBossCommands(NpcProgramId::RagingRavenBeast, commands)) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		const auto source = commands.create;
 		const auto player = reinterpret_cast<const float*>(motion + 0x10);
 		const float dx = x - player[0], dz = z - player[2];
 		unsigned candidate = 0;
@@ -1091,7 +1411,7 @@ namespace Boss
 		if (!body || *reinterpret_cast<const uint64_t*>(body + 0x10) != *reinterpret_cast<const uint64_t*>(node + 0x30))
 			return NpcSpawnStatus::ActorCaptureFailed;
 		Remember(NpcProgramId::RagingRavenBeast, identity, body);
-		const auto stats = *reinterpret_cast<const uintptr_t*>(body + 0x42E8);
+		const auto stats = *reinterpret_cast<const uintptr_t*>(body + Layout::ravenStats);
 		if (!stats || !IsReadableCommittedAddress(stats + 0x323) || *reinterpret_cast<const int*>(stats + 0x314) <= 0 ||
 			*reinterpret_cast<const int*>(stats + 0x31C) <= 0 || ActiveRavenBody() != owner ||
 			!StartRaven(node, body, identity, encounter))
@@ -1108,8 +1428,9 @@ namespace Boss
 	static NpcSpawnStatus SpawnVamp(uint32_t identity, float x, float y, float z, unsigned registered)
 	{
 		if (!VampActive()) return NpcSpawnStatus::WrongEncounter;
-		const auto source = Block(356, 0x44, 0x43, 0x4B4A968B);
-		if (!source) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		BossCommands commands{};
+		if (ResolveBossCommands(NpcProgramId::Vamp, commands)) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		const auto source = commands.create;
 		// Keep the program and direction. Expand the short
 		// position into literal 32-bit X/Z and 16-bit Y. Drop -r and -d.
 		std::array<uint8_t, 0x35> create{};
@@ -1149,7 +1470,7 @@ namespace Boss
 		if (!bar) bar = *reinterpret_cast<const uint64_t*>(body + 0x10) ^ (1ULL << 63);
 		if (!AttachVampEffects(node, body)) return NpcSpawnStatus::EffectsUnlinked;
 		if (*reinterpret_cast<const int*>(body + 0x4B60) != 1 ||
-			!*reinterpret_cast<const uintptr_t*>(body + 0x4B70) ||
+			!*reinterpret_cast<const uintptr_t*>(body + Layout::vampStats) ||
 			*reinterpret_cast<const int*>(body + 0x4B5C) || *reinterpret_cast<const int*>(body + 0x4B64) ||
 			*reinterpret_cast<const int*>(body + 0x4B68) || *reinterpret_cast<const int*>(body + 0x4B6C))
 		{
@@ -1166,18 +1487,18 @@ namespace Boss
 
 	static uintptr_t ActiveBeauty(uint32_t program)
 	{
-		if (!beautyReady || !ActorVtable(program)) return 0;
+		if (!beautyReady || Compatibility::Issue(static_cast<NpcProgramId>(program))) return 0;
 		const auto beast = program == MantisBeautyProgram ? MantisProgram :
-			program == WolfBeautyProgram ? WolfProgram : RavenProgram;
+			program == WolfBeautyProgram ? WolfProgram : program == BeautyProgram ? Program : RavenProgram;
 		if (FindActor(OriginalId(beast), beast)) return 0;
 		const auto id = OriginalId(program);
 		const auto node = FindActor(id, program);
 		const auto body = Body(node, id, program);
-		if (!body || !IsReadableCommittedAddress(body + 0x49FF) ||
+		if (!body || !IsReadableRange(body, Layout::beautyTimer + 8) ||
 			*reinterpret_cast<const uint64_t*>(body + 0x10) != *reinterpret_cast<const uint64_t*>(node + 0x30) ||
-			*reinterpret_cast<const int*>(body + 0x4850) != 1 ||
-			!*reinterpret_cast<const uint64_t*>(body + 0x49F0)) return 0;
-		const auto stats = *reinterpret_cast<const uintptr_t*>(body + 0x4750);
+			*reinterpret_cast<const int*>(body + Layout::beautyMode) != 1 ||
+			!*reinterpret_cast<const uint64_t*>(body + Layout::beautyHud)) return 0;
+		const auto stats = *reinterpret_cast<const uintptr_t*>(body + Layout::beautyStats);
 		return stats && IsReadableCommittedAddress(stats + 0x323) &&
 			*reinterpret_cast<const int*>(stats + 0x314) > 0 &&
 			*reinterpret_cast<const int*>(stats + 0x31C) > 0 ? body : 0;
@@ -1227,10 +1548,9 @@ namespace Boss
 		const auto program = static_cast<uint32_t>(profile);
 		// Use only the combat command. Wolf's proc 526 also has a hidden
 		// transition actor and stores the time option before the callbacks.
-		const auto source = mantis ? Block(560, 0x20, 0x57, 0xF61E75F0) :
-			wolf ? Block(526, 0x3C, 0x69, 0x8B761FB9) :
-			raven ? Block(342, 0x75, 0x5E, 0x364A9CC4) : Block(533, 0x2F, 0x6B, 0xC142E954);
-		if (!source) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		BossCommands commands{};
+		if (ResolveBossCommands(profile, commands)) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		const auto source = commands.create;
 		std::array<uint8_t, 0x48 + 1> create{};
 		std::memcpy(create.data(), source, 0x0E);
 		create[1] = 0x46;
@@ -1289,12 +1609,12 @@ namespace Boss
 			spawned[tracked - 1].retire = retirementPending = true;
 			return NpcSpawnStatus::EffectsUnlinked;
 		}
-		if (*reinterpret_cast<const int*>(body + 0x4850) != 1 ||
+		if (*reinterpret_cast<const int*>(body + Layout::beautyMode) != 1 ||
 			!*reinterpret_cast<const uintptr_t*>(body + 0x540) ||
-			!*reinterpret_cast<const uintptr_t*>(body + 0x4750) ||
-			*reinterpret_cast<const uint64_t*>(body + 0x49F0) !=
+			!*reinterpret_cast<const uintptr_t*>(body + Layout::beautyStats) ||
+			*reinterpret_cast<const uint64_t*>(body + Layout::beautyHud) !=
 				(*reinterpret_cast<const uint64_t*>(body + 0x10) ^ (1ULL << 63)) ||
-			*reinterpret_cast<const uint64_t*>(body + 0x49F8))
+			*reinterpret_cast<const uint64_t*>(body + Layout::beautyTimer))
 		{
 			spawned[tracked - 1].retire = retirementPending = true;
 			return NpcSpawnStatus::ActorInitializationFailed;
@@ -1325,7 +1645,7 @@ namespace Boss
 		const auto body = Body(node, MantisIdentity, MantisProgram);
 		return body && body == *mantisOwner &&
 			*reinterpret_cast<const uint64_t*>(body + 0x10) == *reinterpret_cast<const uint64_t*>(node + 0x30) &&
-			HasVitals(body, 0x42B8, 0x31C) ? body : 0;
+			HasVitals(body, Layout::mantisStats, 0x31C) ? body : 0;
 	}
 
 	// Mantis uses a body pointer, unlike Octopus's node pointer. The native
@@ -1392,7 +1712,7 @@ namespace Boss
 		if (owner && actorThread && tracked && (*reinterpret_cast<const uint8_t*>(rig + 0x38) & 1))
 		{
 			const auto body = *reinterpret_cast<const uintptr_t*>(rig + 8);
-			if (body && body != owner && *reinterpret_cast<const uintptr_t*>(body + 0x4320) == rig)
+			if (body && body != owner && *reinterpret_cast<const uintptr_t*>(body + Layout::mantisRig) == rig)
 			{
 				const auto handle = *reinterpret_cast<const uint64_t*>(body + 0x10);
 				if (const auto* record = MantisCopy(body, handle))
@@ -1413,45 +1733,62 @@ namespace Boss
 		originalPuppetStep(rig);
 	}
 
-	static bool InstallMantisPuppet()
+	static bool InstallMantisPuppet(HookGroup& hooks)
 	{
-		const auto site = FindAob("48 8B C4 55 56 57 48 8D A8 98 FE FF FF 48 81 EC 50 02 00 00 F6 41 38 01 48 8B F1 48 8B 79 08");
-		if (!site || *reinterpret_cast<const uint8_t*>(site + 0x38A) != 0xE8) return false;
-		const auto targets = ReassembleRelativeTarget(site + 0x38A, 1, 5);
+		const auto site = Signature("Mantis.solver", "48 8B C4 55 56 57 48 8D A8 98 FE FF FF 48 81 EC 50 02 00 00 F6 41 38 01 48 8B F1 48 8B 79 08");
+		// Verify all three reads of the singleton, including the helper actually
+		// called by this solver. Their positions can move independently.
+		const auto height = Signature("Mantis.height", "48 8B 0D ?? ?? ?? ?? F3 0F 58 86 5C 01 00 00 F3 0F 11 86 5C 01 00 00 48 8B 01");
+		const auto call = Signature("Mantis.limbCall", "48 8B CE E8 ?? ?? ?? ?? 49 8B 86 38 02 00 00 48 8B 4E 30 0F B7 58 52");
+		const auto limbs = Signature("Mantis.limbOwner", "48 8B 59 08 48 8B F1 48 8B 3D ?? ?? ?? ?? 48 8B CB 0F 29 74 24 40 0F 29 7C 24 30 48 8B 03");
+		const auto arms = Signature("Mantis.armOwner", "4C 8B 3D ?? ?? ?? ?? 49 8B CF 49 8B 07 FF 90 28 01 00 00 0F 28 B4 24 ?? ?? ?? ?? 4C 8B E8 45 85 E4 75 ?? 4D 8B B7 ?? ?? 00 00 48 8B 7E 50 EB ?? 4D 8B B7 ?? ?? 00 00 48 8B 7E 58");
 		const auto slot = reinterpret_cast<uintptr_t>(mantisOwner);
-		if (!targets || ReassembleRelativeTarget(site + 0xB6, 3, 7) != slot ||
-			ReassembleRelativeTarget(site + 0x685, 3, 7) != slot ||
-			ReassembleRelativeTarget(targets + 0x16, 3, 7) != slot) return false;
+		uint32_t left{}, right{};
+		if (!Together(site, height) || !Together(site, call) || !Together(site, arms) ||
+			!Together(ReassembleRelativeTarget(call + 3, 1, 5), limbs) ||
+			ReassembleRelativeTarget(height, 3, 7) != slot || ReassembleRelativeTarget(arms, 3, 7) != slot ||
+			ReassembleRelativeTarget(limbs + 7, 3, 7) != slot ||
+			!Field(arms, 38, left, 0x4200, 0x4400) || !Field(arms, 51, right, 0x4200, 0x4400) ||
+			left != Layout::mantisArms || right != left + 8) return false;
 		auto* hook = reinterpret_cast<void*>(site);
-		if (MH_CreateHook(hook, &UpdateMantisPuppet, reinterpret_cast<void**>(&originalPuppetStep)) != MH_OK) return false;
-		if (MH_EnableHook(hook) == MH_OK) return true;
-		MH_RemoveHook(hook);
-		return false;
+		return hooks.Add(hook, &UpdateMantisPuppet, reinterpret_cast<void**>(&originalPuppetStep));
 	}
 
-	static bool InstallMantisAim()
+	static bool InstallMantisAim(HookGroup& hooks)
 	{
-		const auto site = FindAob("48 89 5C 24 08 57 48 83 EC 20 48 8B 1D ?? ?? ?? ?? 49 8B F8 81 FA 1D 00 1E 00 0F 87");
+		const auto site = Signature("Mantis.aim", "48 89 5C 24 08 57 48 83 EC 20 48 8B 1D ?? ?? ?? ?? 49 8B F8 81 FA 1D 00 1E 00 0F 87");
 		if (!site || ReassembleRelativeTarget(site + 10, 3, 7) != reinterpret_cast<uintptr_t>(mantisOwner)) return false;
 		auto* hook = reinterpret_cast<void*>(site);
-		if (MH_CreateHook(hook, &HandleMantisMessage, reinterpret_cast<void**>(&originalMantisMessage)) != MH_OK) return false;
-		if (MH_EnableHook(hook) == MH_OK) return true;
-		MH_RemoveHook(hook);
-		return false;
+		return hooks.Add(hook, &HandleMantisMessage, reinterpret_cast<void**>(&originalMantisMessage));
 	}
 
-	static bool InstallMantis()
+	static bool InstallMantis(HookGroup& hooks)
 	{
-		const auto ctor = FindAob("48 8D 05 ?? ?? ?? ?? 48 89 03 48 8D 8B D0 42 00 00 E8 ?? ?? ?? ?? 90 33 D2 48 89 93 B0 5D 00 00");
-		const auto cleanup = reinterpret_cast<void*>(FindAob("40 53 48 83 EC 20 48 8B D9 48 8B 89 90 00 00 00 48 85 C9 0F 84 ?? ?? ?? ?? 48 89 7C 24 30 48 8B B9 38 43 00 00"));
-		if (!ctor || !cleanup || std::memcmp(reinterpret_cast<const void*>(ctor + 0x59), "\x48\x89\x1D", 3)) return false;
+		const auto ctor = Signature("Mantis.constructor", "48 8D 05 ?? ?? ?? ?? 48 89 03 48 8D 8B D0 42 00 00 E8 ?? ?? ?? ?? 90 33 D2 48 89 93 B0 5D 00 00");
+		const auto store = Signature("Mantis.owner", "48 8D 40 20 48 83 E9 01 75 ?? 48 89 1D ?? ?? ?? ?? 48 8B C3 48 83 C4 20 5B C3");
+		const auto destroy = Signature("Mantis.destroy", "40 53 48 83 EC 20 48 8B D9 48 8B 89 90 00 00 00 48 85 C9 0F 84 ?? ?? ?? ?? 48 89 7C 24 30 48 8B B9 ?? ?? 00 00 48 85 FF 74 ?? 48 8B CF E8 ?? ?? ?? ?? BA 10 03 00 00");
+		const auto dolls = Signature("Mantis.dolls", "4C 8B 81 ?? ?? 00 00 48 8B 7C 24 30 4D 85 C0 74 ?? 49 8B 00 BA 01 00 00 00 49 8B C8 FF 10 48 8B 8B 90 00 00 00 4C 8B 81 ?? ?? 00 00 4D 85 C0");
+		const auto stats = Signature("Mantis.stats", "48 8B AF ?? ?? 00 00 48 89 B4 24 ?? ?? 00 00 40 32 F6 4C 89 74 24 68 45 32 F6");
+		const auto events = Signature("Mantis.dollEvents", "40 38 B7 ?? ?? 00 00 75 ?? 48 8B CF C6 87 ?? ?? 00 00 01 C6 87 ?? ?? 00 00 01 E8 ?? ?? ?? ?? E9 ?? ?? ?? ?? 3B 87 ?? ?? 00 00 75 ?? 40 38 B7 ?? ?? 00 00 75 ?? 48 8B CF C6 87 ?? ?? 00 00 01 66 C7 87 ?? ?? 00 00 01 01");
+		const auto rig = Signature("Mantis.rig", "48 8B 8F ?? ?? 00 00 E8 ?? ?? ?? ?? 48 8B 07 48 8B CF FF 90 28 01 00 00 48 8B 17 48 8B CF 48 8B D8 FF 92");
+		uint32_t second{}, written{}, next{}, both{};
+		if (!Together(ctor, store) || !Together(destroy, dolls) || !Together(stats, events) ||
+			!Field(stats, 3, Layout::mantisStats, 0x4200, 0x4300) ||
+			!Field(rig, 3, Layout::mantisRig, 0x4200, 0x4400) ||
+			!Field(destroy, 33, Layout::mantisArms, 0x4200, 0x4400) ||
+			!Field(dolls, 3, Layout::mantisDolls, 0x4200, 0x4400) ||
+			!Field(dolls, 40, second, 0x4200, 0x4400) || second != Layout::mantisDolls + 8 ||
+			Layout::mantisStats >= Layout::mantisRig || Layout::mantisRig >= Layout::mantisArms ||
+			Layout::mantisArms + 8 >= Layout::mantisDolls ||
+			!Field(events, 3, Layout::mantisEvents, 0x5C00, 0x5DFF, 1) ||
+			!Field(events, 21, written, 0x5C00, 0x5DFF, 1) || written != Layout::mantisEvents ||
+			!Field(events, 47, next, 0x5C00, 0x5DFF, 1) || next != written + 1 ||
+			!Field(events, 66, both, 0x5C00, 0x5DFF, 1) || both != written) return false;
 		mantisVtable = ReassembleRelativeTarget(ctor, 3, 7);
-		mantisOwner = reinterpret_cast<uintptr_t*>(ReassembleRelativeTarget(ctor + 0x59, 3, 7));
-		if (!mantisVtable || !mantisOwner || !IsReadableCommittedAddress(reinterpret_cast<uintptr_t>(mantisOwner))) return false;
-		if (MH_CreateHook(cleanup, &DestroyMantis, reinterpret_cast<void**>(&originalDestroyMantis)) != MH_OK) return false;
-		if (MH_EnableHook(cleanup) == MH_OK) return true;
-		MH_RemoveHook(cleanup);
-		return false;
+		mantisOwner = reinterpret_cast<uintptr_t*>(ReassembleRelativeTarget(store + 10, 3, 7));
+		if (!Data(mantisVtable) || !Data(reinterpret_cast<uintptr_t>(mantisOwner))) return false;
+		auto cleanup = reinterpret_cast<void*>(destroy);
+		return hooks.Add(cleanup, &DestroyMantis, reinterpret_cast<void**>(&originalDestroyMantis));
 	}
 
 	// Search the room at hover height. The native body has radius 400
@@ -1485,8 +1822,9 @@ namespace Boss
 	{
 		const auto owner = ActiveMantis();
 		if (!owner) return NpcSpawnStatus::WrongEncounter;
-		const auto source = Block(550, 2, 62, 0x42426C3F);
-		if (!source) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		BossCommands commands{};
+		if (ResolveBossCommands(NpcProgramId::ScreamingMantisBeast, commands)) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		const auto source = commands.create;
 		if (!*slotsInitialized || FreeRenderSlots(RavenReserve+1) <= RavenReserve)
 			return NpcSpawnStatus::RenderCapacityLow;
 		Point spot{};
@@ -1513,8 +1851,8 @@ namespace Boss
 		auto& bar = *reinterpret_cast<uint64_t*>(body + 0x4420);
 		const bool privateBar = bar == marker;
 		if (privateBar) bar = *reinterpret_cast<const uint64_t*>(node + 0x30) ^ (1ULL << 63);
-		if (!privateBar || ActiveMantis() != owner || !HasVitals(body, 0x42B8, 0x31C) ||
-			!*reinterpret_cast<const uintptr_t*>(body + 0x4368) || !*reinterpret_cast<const uintptr_t*>(body + 0x4370) ||
+		if (!privateBar || ActiveMantis() != owner || !HasVitals(body, Layout::mantisStats, 0x31C) ||
+			!*reinterpret_cast<const uintptr_t*>(body + Layout::mantisDolls) || !*reinterpret_cast<const uintptr_t*>(body + Layout::mantisDolls + 8) ||
 			!MoveActor(body, spot))
 		{
 			spawned[tracked-1].retire = retirementPending = true;
@@ -1524,7 +1862,7 @@ namespace Boss
 		// threshold (+5DE8/+5DEC). Copies have no stage callbacks, so step
 		// 0x3EA would wait forever. Mark just those two events consumed.
 		// Leave the hit counter, doll health and drop logic to the game.
-		auto* events = reinterpret_cast<uint8_t*>(body + 0x5D10);
+		auto* events = reinterpret_cast<uint8_t*>(body + Layout::mantisEvents);
 		events[0] = events[1] = 1;
 		countAfterSpawn.store(registered+1);
 		TrainerLog::Write("Mantis registered=%u id=%08X position=%.0f %.0f %.0f", registered+1, identity, spot.x, spot.y, spot.z);
@@ -1569,8 +1907,8 @@ namespace Boss
 			if (!collect(read(rig + 0x3500 + i*8), rig + 0x80 + i*0x40)) return false;
 		for (unsigned side = 0; side < 2; ++side)
 		{
-			const auto doll = read(body + 0x4368 + side*8);
-			const auto arm = read(body + 0x4338 + side*8);
+			const auto doll = read(body + Layout::mantisDolls + side*8);
+			const auto arm = read(body + Layout::mantisArms + side*8);
 			if (!doll || !arm || !IsReadableCommittedAddress(doll + 0x18FF) || read(doll + 0x18F8) != arm ||
 				read(doll + 0x10) != record.handle || !IsReadableCommittedAddress(arm + 0x27)) return false;
 			const auto model = read(arm + 0x20);
@@ -1595,7 +1933,7 @@ namespace Boss
 		const auto node = FindActor(WolfIdentity, WolfProgram);
 		const auto body = Body(node, WolfIdentity, WolfProgram);
 		return body && *reinterpret_cast<const uint64_t*>(body + 0x10) == *reinterpret_cast<const uint64_t*>(node + 0x30)
-			&& HasVitals(body, 0xE20, 0x31C) ? body : 0;
+			&& HasVitals(body, Layout::wolfStats, 0x31C) ? body : 0;
 	}
 
 	// Wolf's motion center is higher than Snake's. Compare their feet
@@ -1682,19 +2020,17 @@ namespace Boss
 		// Only the create command in proc523. Preserve the arena routes, cover
 		// and difficulty settings. Substitute the stage's empty procedure for
 		// callbacks 534 and 529..533, without touching shared script memory.
-		const auto source = Block(523, 0x63, 0x72B, 0x84DDFC52);
-		size_t length{};
-		const auto noop = Procedure(516, length);
-		if (!source || !noop || length != 2 || noop[0] != 0x81 || noop[1])
-			return NpcSpawnStatus::UnsupportedSpawnProfile;
+		BossCommands commands{};
+		if (ResolveBossCommands(NpcProgramId::CryingWolfBeast, commands)) return NpcSpawnStatus::UnsupportedSpawnProfile;
 		if (!*slotsInitialized || FreeRenderSlots(RavenReserve+1) <= RavenReserve)
 			return NpcSpawnStatus::RenderCapacityLow;
 		Point spot{};
 		if (!NearbySpot(motion, x, z, true, spot)) return NpcSpawnStatus::NoClearGround;
 		std::array<uint8_t, 0x72C> create{};
-		std::memcpy(create.data(), source, create.size()-1);
+		std::memcpy(create.data(), commands.create, create.size()-1);
 		std::memcpy(create.data()+12, &identity, 3);
-		for (unsigned i = 0; i < 6; ++i) create[22+3*i] = 4; // 08 04 02
+		for (unsigned i = 0; i < 6; ++i)
+			std::memcpy(create.data() + 22 + 3*i, &commands.noop, sizeof(commands.noop));
 		const auto marker = RunWithPrivateBar(create.data(), owner, identity);
 		const auto node = FindActor(identity, WolfProgram);
 		const auto body = Body(node, identity, WolfProgram);
@@ -1705,7 +2041,7 @@ namespace Boss
 		if (privateBar) bar = *reinterpret_cast<const uint64_t*>(body + 0x10) ^ (1ULL << 63);
 		if (body == owner || !AttachWolfEffects(node, body)) return NpcSpawnStatus::EffectsUnlinked;
 		Remember(NpcProgramId::CryingWolfBeast, identity, body);
-		if (!privateBar || !HasVitals(body, 0xE20, 0x31C) || ActiveWolf() != owner || !MoveActor(body, spot))
+		if (!privateBar || !HasVitals(body, Layout::wolfStats, 0x31C) || ActiveWolf() != owner || !MoveActor(body, spot))
 		{
 			spawned[tracked-1].retire = retirementPending = true;
 			return NpcSpawnStatus::ActorInitializationFailed;
@@ -1734,9 +2070,8 @@ namespace Boss
 
 		const bool beauty = IsBeauty(profile);
 		const auto program = static_cast<uint32_t>(profile);
-		const auto owner = *stageActor;
-		if ((ravenBeauty || wolfBeauty || mantisBeauty) && !ActiveBeauty(program)) return NpcSpawnStatus::WrongEncounter;
-		if (program == BeautyProgram && owner) return NpcSpawnStatus::WrongEncounter;
+		const auto owner = profile == NpcProgramId::LaughingOctopusBeast ? *stageActor : 0;
+		if (beauty && !ActiveBeauty(program)) return NpcSpawnStatus::WrongEncounter;
 		bool foundOwner = false;
 		bool freeSlot = false;
 		unsigned registered = 0;
@@ -1768,14 +2103,17 @@ namespace Boss
 			return SpawnVamp(identity, spot.x, spot.y, spot.z, registered);
 		}
 		if (beauty) return SpawnBeauty(profile, identity, x, y, z, registered);
+		const auto originalBody = Body(owner, StageIdentity, Program);
+		if (!originalBody || !HasVitals(originalBody, Layout::octopusStats, 0x31C)) return NpcSpawnStatus::WrongEncounter;
 		const auto pool = StagePoolHandle(owner);
 		if (!pool) return NpcSpawnStatus::WrongEncounter;
 
 		// proc511 contains unrelated encounter actors before the beast, then a
 		// shared table reset at +C30. Run only its per-instance commands.
-		const auto commands = Block(511, 0x187, 0xC30, 0x75196E42);
-		const auto actions = Block(523, 0, 0xA3, 0x29458E0C);
-		if (!commands || !actions) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		BossCommands script{};
+		if (ResolveBossCommands(profile, script)) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		const auto commands = script.create;
+		const auto actions = script.actions;
 		std::array<uint8_t, 0x9D + 1> create{};
 		std::memcpy(create.data(), commands, create.size() - 1);
 		std::memcpy(create.data() + 0x0B, &identity, 3); // 0x06 strcode
@@ -1871,13 +2209,13 @@ static void RetireDetachedItems()
 		const auto controller = entry.owner.handle & 0x000FFFFFFFFFFFFFull;
 		if (!item || !controller || !requestDestroy ||
 			!IsReadableCommittedAddress(item + 8) || !IsReadableCommittedAddress(item + 0x97) ||
-			!IsReadableCommittedAddress(item + 0x1AC0) || !IsReadableCommittedAddress(item + 0x1BA7) ||
+			!IsReadableCommittedAddress(item + Layout::equipmentContext) || !IsReadableCommittedAddress(item + Layout::equipmentContext + 0xE7) ||
 			*reinterpret_cast<const uint64_t*>(item + 0x30) != entry.handle ||
 			*reinterpret_cast<const uintptr_t*>(item + 8) != attachedItemUpdate ||
 			*reinterpret_cast<const uintptr_t*>(item + 0x40) ||
 			*reinterpret_cast<const uint64_t*>(item + 0x90) != entry.owner.handle ||
-			*reinterpret_cast<const uintptr_t*>(item + 0x1AC0) ||
-			*reinterpret_cast<const uintptr_t*>(item + 0x1BA0) != entry.owner.motion ||
+			*reinterpret_cast<const uintptr_t*>(item + Layout::equipmentContext) ||
+			*reinterpret_cast<const uintptr_t*>(item + Layout::equipmentContext + 0xE0) != entry.owner.motion ||
 			(IsReadableCommittedAddress(controller + 0x37) &&
 			*reinterpret_cast<const uint64_t*>(controller + 0x30) == entry.owner.handle)) continue;
 		requestDestroy(entry.handle);
@@ -1891,7 +2229,7 @@ static void RetireDetachedItems()
 // transform path (+08) does not require an owner model.
 static int __fastcall UpdateEquipmentTransform(uintptr_t context, uintptr_t model, uintptr_t frame, uintptr_t item)
 {
-	if (lastSoldierRemoval && context == item + 0x1AC0 &&
+	if (lastSoldierRemoval && context == item + Layout::equipmentContext &&
 		*reinterpret_cast<const uintptr_t*>(item + 8) == attachedItemUpdate &&
 		!*reinterpret_cast<const uintptr_t*>(context + 8) &&
 		GetTickCount64() - lastSoldierRemoval < 2000)
@@ -1936,35 +2274,47 @@ static void* __fastcall LookupRecord(uint32_t type, uint32_t stage, uint32_t ide
 	return originalLookup(type, stage, identity);
 }
 
-static bool Install()
+static bool Install(HookGroup& hooks)
 {
-	const auto init = FindAob("48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 56 41 57 48 8D 6C 24 B9 48 81 EC 90 00 00 00 4C 8B 3D ?? ?? ?? ?? 48 B8 30 30 00 80 81 02 00 01");
-	auto lookup = reinterpret_cast<void*>(FindAob("48 83 EC 28 E8 ?? ?? ?? ?? 48 85 C0 75 05 48 83 C4 28 C3 48 83 C0 14"));
-	const auto release = FindAob("48 8B 0D ?? ?? ?? ?? 48 8B D7 E8 ?? ?? ?? ?? 83 63 30 FD 48 8B 5B 08 48 85 DB 74 ??");
+	const auto init = Signature("Soldier.initialize", "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 55 41 56 41 57 48 8D 6C 24 B9 48 81 EC 90 00 00 00 4C 8B 3D ?? ?? ?? ?? 48 B8 30 30 00 80 81 02 00 01");
+	auto lookup = reinterpret_cast<void*>(Signature("Soldier.lookup", "48 83 EC 28 E8 ?? ?? ?? ?? 48 85 C0 75 05 48 83 C4 28 C3 48 83 C0 14"));
+	const auto release = Signature("Soldier.history", "48 8B 0D ?? ?? ?? ?? 48 8B D7 E8 ?? ?? ?? ?? 83 63 30 FD 48 8B 5B 08 48 85 DB 74 ??");
 	// DownedSoldier_RegisterAndInitialize (+8C03E0), before the 64-slot search.
-	const auto bodies = FindAob("4C 8B 15 ?? ?? ?? ?? 45 8B E9 8B BC 24 A0 00 00 00 44 8B E2 8B 84 24 A8 00 00 00 48 8B D9 89 B9 0C 44 00 00 89 81 10 44 00 00");
-	const auto bodyUpdate = FindAob("48 8B 06 48 8B CE FF 50 18 48 8B CE E8 ?? ?? ?? ?? 84 C0 75 ?? F7 86 04 44 00 00 00 40 00 00");
+	const auto bodies = Signature("Soldier.downedManager", "4C 8B 15 ?? ?? ?? ?? 45 8B E9 8B BC 24 A0 00 00 00 44 8B E2 8B 84 24 A8 00 00 00 48 8B D9 89 B9 0C 44 00 00 89 81 10 44 00 00");
+	const auto bodyUpdate = Signature("Soldier.bodyRemoval", "40 53 48 83 EC 20 8B 91 04 44 00 00 48 8B D9 8B 89 08 44 00 00 8B C2 C1 E8 1D A8 01 74 ?? 0F BA F1 09 81 C9 11 20 00 00");
 	if (!init || !lookup || !release || !bodies || !bodyUpdate || !requestDestroy) return false;
-	processBodyRemoval = reinterpret_cast<ProcessBodyRemoval>(ReassembleRelativeTarget(bodyUpdate + 12, 1, 5));
+	processBodyRemoval = reinterpret_cast<ProcessBodyRemoval>(bodyUpdate);
 	downedManagerSlot = reinterpret_cast<const uintptr_t*>(ReassembleRelativeTarget(bodies, 3, 7));
 	historySlot = reinterpret_cast<const uintptr_t*>(ReassembleRelativeTarget(release, 3, 7));
 	releaseHistory = reinterpret_cast<ReleaseHistory>(ReassembleRelativeTarget(release + 10, 1, 5));
 	if (!historySlot || !releaseHistory || !downedManagerSlot || !processBodyRemoval) return false;
-	attachedItemUpdate = FindAob("40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 8B 83 44 1C 00 00 89 83 E0 1C 00 00");
-	auto transform = reinterpret_cast<void*>(FindAob("48 89 5C 24 10 56 48 83 EC 40 8B 42 50 48 8B DA 89 81 B0 00 00 00 48 8B F1 8B 42 54 89 81 B4 00 00 00"));
-	if (!attachedItemUpdate || !transform) return false;
+	attachedItemUpdate = Signature("Soldier.equipmentUpdate", "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 8B 83 ?? ?? 00 00 89 83 ?? ?? 00 00 48 83 C4 20 5B C3");
+	auto transform = reinterpret_cast<void*>(Signature("Soldier.transform", "48 89 5C 24 10 56 48 83 EC 40 8B 42 50 48 8B DA 89 81 B0 00 00 00 48 8B F1 8B 42 54 89 81 B4 00 00 00"));
+	const auto binding = Signature("Soldier.squadBinding", "48 89 B3 ?? ?? 00 00 48 8B 46 20 48 89 83 ?? ?? 00 00 48 8B 3D ?? ?? ?? ?? 48 8B CF E8");
+	if (!Together(registerActorAddress, binding) ||
+		!Field(binding, 3, Layout::squad, 0x4400, 0x4700) ||
+		!Field(binding, 14, Layout::navigation, 0x4400, 0x4700) ||
+		Layout::squad != Layout::navigation + 8) return false;
+	const auto combat = Compatibility::LocalSignature("Soldier.statsLoad", init,
+		{0x48,0x8B,0x93,-1,-1,0,0,0x4C,0x8D,0x0D,-1,-1,-1,-1,0x48,0x8B,0xC8,0x41,0xB8,0x54,0x1B,0x14,0,0xE8});
+	if (!Compatibility::Check("Soldier.stats", Field(combat, 3, Layout::soldierStats, 0x4200, 0x4400))) return false;
+	const auto bind = Signature("Soldier.equipmentBinding", "48 8D 05 ?? ?? ?? ?? 48 89 87 ?? ?? 00 00 66 89 9F ?? ?? 00 00 48 89 9F ?? ?? 00 00 C7 87");
+	uint32_t offset{}, clear{}, callback{}, updateField{}, cacheField{};
+	if (!attachedItemUpdate || !transform || !bind ||
+		ReassembleRelativeTarget(bind, 3, 7) != reinterpret_cast<uintptr_t>(transform) ||
+		!Field(bind, 10, offset, 0x1400, 0x2000) || !Field(bind, 17, clear, 0x1400, 0x2200, 4) ||
+		!Field(bind, 24, callback, 0x1400, 0x2200) || clear != offset + 0xC4 || callback != offset + 8 ||
+		!Field(attachedItemUpdate, 24, updateField, 0x1400, 0x2400, 4) ||
+		!Field(attachedItemUpdate, 30, cacheField, 0x1400, 0x2400, 4) || cacheField != updateField + 0x9C || updateField != offset + 0x244) return false;
+	// The equipment model begins after the 0xC0-byte item header.
+	Layout::equipmentContext = offset + 0xC0;
 	managerSlot = ReassembleRelativeTarget(init + 0x20, 3, 7);
+	if (!Data(managerSlot) || !Data(reinterpret_cast<uintptr_t>(downedManagerSlot)) ||
+		!Data(reinterpret_cast<uintptr_t>(historySlot)) || !Code(reinterpret_cast<uintptr_t>(releaseHistory))) return false;
 	auto target = reinterpret_cast<void*>(init);
-	if (MH_CreateHook(target, &InitializeActor, reinterpret_cast<void**>(&originalInitialize)) != MH_OK)
-		return false;
-	if (MH_CreateHook(lookup, &LookupRecord, reinterpret_cast<void**>(&originalLookup)) == MH_OK &&
-		MH_CreateHook(transform, &UpdateEquipmentTransform, reinterpret_cast<void**>(&originalEquipmentTransform)) == MH_OK &&
-		MH_EnableHook(transform) == MH_OK && MH_EnableHook(target) == MH_OK && MH_EnableHook(lookup) == MH_OK)
-		return true;
-	if (originalEquipmentTransform) MH_RemoveHook(transform);
-	MH_RemoveHook(target);
-	if (originalLookup) MH_RemoveHook(lookup);
-	return false;
+	return hooks.Add(transform, &UpdateEquipmentTransform, reinterpret_cast<void**>(&originalEquipmentTransform)) &&
+		hooks.Add(target, &InitializeActor, reinterpret_cast<void**>(&originalInitialize)) &&
+		hooks.Add(lookup, &LookupRecord, reinterpret_cast<void**>(&originalLookup));
 }
 
 static bool ControllerContainsActor(uintptr_t controller, uintptr_t actor)
@@ -2180,7 +2530,7 @@ static bool DestroySoldier(uintptr_t actor)
 		if (!observer || observer == actor || !IsReadableCommittedAddress(observer + 0x42BF)) continue;
 		removed += ForgetSoldier(*reinterpret_cast<const uintptr_t*>(observer + 0x42B8), actor);
 	}
-	DetachMember(*reinterpret_cast<const uintptr_t*>(actor + 0x4580), actor);
+	DetachMember(*reinterpret_cast<const uintptr_t*>(actor + Layout::squad), actor);
 	TrainerLog::Write("Removing soldier id=%08X perception entries=%u",
 		*reinterpret_cast<const uint32_t*>(actor + 0x18), removed);
 	lastSoldierRemoval = GetTickCount64();
@@ -2203,42 +2553,41 @@ static uintptr_t FindController(uintptr_t actor)
 		if (!other || other == actor || !IsReadableCommittedAddress(other) ||
 			*reinterpret_cast<const uintptr_t*>(other) != *reinterpret_cast<const uintptr_t*>(actor))
 			continue;
-		const auto controller = *reinterpret_cast<const uintptr_t*>(other + 0x4580);
+		const auto controller = *reinterpret_cast<const uintptr_t*>(other + Layout::squad);
 		if (ControllerContainsActor(controller, other) && ControllerHasFreeActorSlot(controller))
 			return controller;
 	}
 	return 0;
 }
 
+// The Cove Valley call supplies the model's local frame. Match the argument
+// template and validate both procedure IDs from the live call. A renumbered
+// call is safe only when both target procedures still have their known bodies.
+static const uint8_t* CoveValleyCall()
+{
+	StageScript script;
+	if (!script.Read()) return nullptr;
+	const auto call = script.Find(0x46010E, 23, 46, [](const uint8_t* p) {
+		return p[0] == 0x7D && p[1] == 0x2C && Hash(p + 4, 37) == 0xC78F57F2 &&
+			p[43] == 0xC1 && p[44] == 0xC2 && !p[45];
+	});
+	if (!call) return nullptr;
+	const auto spawn = script.Procedure(call[2] | call[3] << 8);
+	const auto callback = script.Procedure(call[41] | call[42] << 8);
+	if (spawn.size() != 522 || callback.size() != 300 ||
+		Hash(callback.data(), callback.size()) != 0x4CD19AD3) return nullptr;
+	// This covers both PMC command branches in the Cove Valley archive.
+	return Hash(spawn.data(), spawn.size()) == 0x9004E5CB ? call : nullptr;
+}
+
 static NpcSpawnStatus Spawn(uint32_t actorIdentity, float spawnX, float spawnY, float spawnZ)
 {
-	// Other Act 2 stages have the same record type but an unrelated proc661.
-	// Require the direct South America PMC command in this procedure.
-	size_t length{};
-	const auto code = Procedure(661, length);
-	constexpr uint8_t pmcCommand[] = {0xC9, 0x2B, 0x08, 0x08, 0x06, 0xBE, 0x4B, 0xA6};
-	if (!code || std::search(code, code + length, std::begin(pmcCommand), std::end(pmcCommand)) == code + length)
-		return NpcSpawnStatus::UnsupportedSpawnProfile;
-	// Cove Valley proc661 supplies the local frame needed by the PMC model.
-	uint8_t create[] =
-	{
-		0x7D, 0x2C, 0x95, 0x02,             // Call proc661; 0x2C-byte payload.
-		0x0D, 0x00, 0x00, 0x00, 0x01,       // Generated indexed actor identity.
-		0x01, 0x80, 0x3E,                   // 16000
-		0x01, 0xE0, 0x2E,                   // 12000
-		0x09, 0x30, 0x91, 0x00, 0x00,       // 37168
-		0xC4, 0xC1, 0xC1,                   // 3, 0, 0
-		0x06, 0x0E, 0x01, 0x46,             // [46010E]
-		0x06, 0x37, 0x81, 0x8A,             // [8A8137]
-		0xC6,                               // 5
-		0x06, 0xF3, 0xA0, 0xE3,             // [E3A0F3]
-		0x01, 0x58, 0x1B,                   // 7000
-		0xC4,                               // 3
-		0x08, 0x66, 0x02,                   // 614
-		0xC1, 0xC2,                         // 0, 1
-		0x00,                               // End procedure arguments.
-		0x00,                               // End standalone script.
-	};
+	char stage[9]{};
+	if (!CurrentStage(stage) || std::strcmp(stage, "s02a10l")) return NpcSpawnStatus::WrongEncounter;
+	const auto call = CoveValleyCall();
+	if (!call) return NpcSpawnStatus::UnsupportedSpawnProfile;
+	uint8_t create[47]{};
+	std::memcpy(create, call, sizeof(create)-1);
 	std::memcpy(create + 5, &actorIdentity, 4);
 	// Bind behavior, set up navigation, then arm it. GCL advances by each
 	// command's encoded length, so place the standalone terminator at the end.
@@ -2285,8 +2634,8 @@ static NpcSpawnStatus Spawn(uint32_t actorIdentity, float spawnX, float spawnY, 
 	if (actor) run(configure, nullptr, 0);
 	active = nullptr;
 	if (!actor) return NpcSpawnStatus::ActorCaptureFailed;
-	uintptr_t& navigationContext = *reinterpret_cast<uintptr_t*>(actor + 0x4578);
-	uintptr_t& controller = *reinterpret_cast<uintptr_t*>(actor + 0x4580);
+	uintptr_t& navigationContext = *reinterpret_cast<uintptr_t*>(actor + Layout::navigation);
+	uintptr_t& controller = *reinterpret_cast<uintptr_t*>(actor + Layout::squad);
 	if (!ControllerContainsActor(controller, actor))
 	{
 		const auto sharedController = FindController(actor);
@@ -2317,7 +2666,7 @@ static NpcSpawnStatus Spawn(uint32_t actorIdentity, float spawnX, float spawnY, 
 	// copying each maximum to its current value, FUN_140B84040 synchronizes the
 	// linked combat state/callbacks that raw field writes miss. AI wake-up is kept
 	// separate while its first-contact transition is traced dynamically.
-	const uintptr_t combatContext = *reinterpret_cast<const uintptr_t*>(actor + 0x42B0);
+	const uintptr_t combatContext = *reinterpret_cast<const uintptr_t*>(actor + Layout::soldierStats);
 	if (!combatContext || !IsReadableCommittedAddress(combatContext + 0x358))
 	{
 		return NpcSpawnStatus::ActorInitializationFailed;
@@ -2341,24 +2690,26 @@ static NpcSpawnStatus Spawn(uint32_t actorIdentity, float spawnX, float spawnY, 
 struct FrogProfile
 {
 	const char* stage;
-	unsigned proc, offset, size;
+	unsigned size;
 	uint32_t hash;
 	uint64_t args[12];
 };
 static constexpr FrogProfile frogStages[] = {
-	{"s01a40l",741,124,187,0x9F9ED625,{0,0xA3A553,0,0xA3A553,0,0x2FA53B,0}},
-	{"s02a50l",636,2,166,0xA325A56B,{0,0x3C5B87,0,0x6E508B}},
-	{"s02a60l",418,2,187,0xDBA16AB8,{0,0x16CC23,1,0xA00,0,2,0,3,0x16B6AE,0x87B698,0xC65978,6000}},
-	{"s04a30l",514,2,166,0xA9C621E2,{0,0x03F1C0,0,0x03F1C0,0,0xF4BCC7,0x16CC23}},
-	{"s05a10l",477,2,175,0xFE58947D,{0,0x16CC23,0x16CC51,1,0,2,0xC9CCFF,0xB50AB2,0xF98A9B,392,0x410A95}},
-	{"s05a20l",543,2,167,0xD391F8A9,{0,0x16CC23,0x200006,0x9D0D82,0x6251D7,0x9EB1D6,548}},
+	{"s01a40l",187,0x9F9ED625,{0,0xA3A553,0,0xA3A553,0,0x2FA53B,0}},
+	{"s02a50l",166,0xA325A56B,{0,0x3C5B87,0,0x6E508B}},
+	{"s02a60l",187,0xDBA16AB8,{0,0x16CC23,1,0xA00,0,2,0,3,0x16B6AE,0x87B698,0xC65978,6000}},
+	{"s04a30l",166,0xA9C621E2,{0,0x03F1C0,0,0x03F1C0,0,0xF4BCC7,0x16CC23}},
+	{"s05a10l",175,0xFE58947D,{0,0x16CC23,0x16CC51,1,0,2,0xC9CCFF,0xB50AB2,0xF98A9B,392,0x410A95}},
+	{"s05a20l",167,0xD391F8A9,{0,0x16CC23,0x200006,0x9D0D82,0x6251D7,0x9EB1D6,548}},
 };
 static uintptr_t frogVtable{};
+using BeginPatrol = void(__fastcall*)(uintptr_t);
+static BeginPatrol beginPatrol{};
 // FROGs use the state machine at +E7D0, not the generic soldier action
 // layers at +38. Start their native patrol once, after squad registration.
 static bool StartFrog(uintptr_t actor)
 {
-	if (!(*reinterpret_cast<const uint32_t*>(actor + 0xBEB0) & 0x10)) return false;
+	if (!(*reinterpret_cast<const uint32_t*>(actor + Layout::patrolFlags) & 0x10)) return false;
 	const auto machine = *reinterpret_cast<const uintptr_t*>(actor + 0xE7D0);
 	const auto route = *reinterpret_cast<const uintptr_t*>(actor + 0x42D8);
 	if (!machine || !IsReadableCommittedAddress(machine + 0x57) ||
@@ -2366,10 +2717,8 @@ static bool StartFrog(uintptr_t actor)
 		!*reinterpret_cast<const uintptr_t*>(machine + 0x20) ||
 		!route || !IsReadableCommittedAddress(route + 0x77) ||
 		!*reinterpret_cast<const uintptr_t*>(actor + 0x42B8)) return false;
-	using Begin = void(__fastcall*)(uintptr_t);
-	const auto begin = *reinterpret_cast<const Begin*>(frogVtable + 0x1C0);
-	if (!begin) return false;
-	begin(actor);
+	if (!beginPatrol || *reinterpret_cast<const uintptr_t*>(actor) != frogVtable) return false;
+	beginPatrol(actor);
 	TrainerLog::Write("FROG startup state=%u route=%06X",
 		*reinterpret_cast<const uint32_t*>(machine + 8), *reinterpret_cast<const uint32_t*>(route + 0x74));
 	return true;
@@ -2384,7 +2733,9 @@ static const FrogProfile* FrogStage(const char* stage)
 
 static bool FrogCommand(const FrogProfile& profile, uint8_t (&script)[256])
 {
-	const auto data = Block(profile.proc, profile.offset, profile.size, profile.hash);
+	StageScript stage;
+	if (profile.size < 12 || profile.size >= sizeof(script) || !stage.Read()) return false;
+	const auto data = stage.Block(static_cast<uint32_t>(NpcProgramId::HavenTrooper), profile.size, profile.hash);
 	if (!data || data[0] != 0x6D || data[1]+2u != profile.size || data[10] != 0x41 || data[profile.size-1]) return false;
 	std::memcpy(script, data, 11);
 	unsigned end = 11;
@@ -2408,9 +2759,9 @@ static bool FrogCommand(const FrogProfile& profile, uint8_t (&script)[256])
 	script[end] = script[end+1] = 0;
 	// Wolf's proc514 applies the native 0x200000 actor option separately.
 	// Keep its arg1 binding but exclude the following fixed-size stage table.
-	if (profile.proc == 514)
+	if (!std::strcmp(profile.stage, "s04a30l"))
 	{
-		const auto flags = Block(514, 168, 27, 0x1F04C287);
+		const auto flags = stage.Block(0xC62349, 27, 0x1F04C287);
 		if (!flags || end + 28 >= sizeof(script)) return false;
 		std::memcpy(script+end+1, flags, 27);
 		script[end+28] = 0;
@@ -2428,8 +2779,8 @@ static uintptr_t FrogController(uint32_t preferredArea = 0)
 		const auto actor = slot.actor;
 		if (!actor) { free = true; continue; }
 		if (matched || *reinterpret_cast<const uintptr_t*>(actor) != frogVtable ||
-			!HasVitals(actor, 0x42B0, 0x31C)) continue;
-		const auto squad = *reinterpret_cast<const uintptr_t*>(actor + 0x4580);
+			!HasVitals(actor, Layout::soldierStats, 0x31C)) continue;
+		const auto squad = *reinterpret_cast<const uintptr_t*>(actor + Layout::squad);
 		if (ControllerContainsActor(squad, actor) && ControllerHasFreeActorSlot(squad) &&
 			*reinterpret_cast<const uintptr_t*>(squad+0x20))
 		{
@@ -2478,7 +2829,7 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 	// encounter sets +45AC bit 28 and bypasses normal patrol selection.
 	auto local = *profile;
 	local.args[0] = identity;
-	const auto path = profile->proc == 741 ? ActOnePatrol(spot) : FrogPatrol{};
+	const auto path = !std::strcmp(stage, "s01a40l") ? ActOnePatrol(spot) : FrogPatrol{};
 	const auto squad = FrogController(path.area);
 	if (!squad) return NpcSpawnStatus::RegistryFull;
 	if (path.area)
@@ -2497,7 +2848,7 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 		const auto actor = slot.actor;
 		if (!actor || *reinterpret_cast<const uintptr_t*>(actor) != frogVtable ||
 			*reinterpret_cast<const uint32_t*>(actor+0x18) != identity) continue;
-		auto controller = *reinterpret_cast<const uintptr_t*>(actor+0x4580);
+		auto controller = *reinterpret_cast<const uintptr_t*>(actor+Layout::squad);
 		if (!controller && ControllerHasFreeActorSlot(squad))
 		{
 			// +809AC0 clears incompatible paths. Preserve only the two
@@ -2510,7 +2861,7 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 				std::memcpy(&alert, reinterpret_cast<const void*>(actor + 0x4694), sizeof(alert));
 			}
 			reinterpret_cast<void(__fastcall*)(uintptr_t,uintptr_t)>(registerActorAddress)(squad,actor);
-			controller = *reinterpret_cast<const uintptr_t*>(actor+0x4580);
+			controller = *reinterpret_cast<const uintptr_t*>(actor+Layout::squad);
 			if (path.area && controller == squad)
 			{
 				const auto restore = [&](uintptr_t offset, const RouteRef& ref) {
@@ -2522,8 +2873,8 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 				restore(0x4694, alert);
 			}
 		}
-		const auto combat = *reinterpret_cast<const uintptr_t*>(actor+0x42B0);
-		if (!combat || !ControllerContainsActor(controller,actor) || !*reinterpret_cast<const uintptr_t*>(actor+0x4578) ||
+		const auto combat = *reinterpret_cast<const uintptr_t*>(actor+Layout::soldierStats);
+		if (!combat || !ControllerContainsActor(controller,actor) || !*reinterpret_cast<const uintptr_t*>(actor+Layout::navigation) ||
 			!StartFrog(actor) || !MoveActor(actor,spot))
 		{
 			DiscardSoldier(NpcProgramId::HavenTrooper, identity, actor);
@@ -2531,7 +2882,7 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 		}
 		reinterpret_cast<void(__fastcall*)(uintptr_t)>(restoreActorVitalsAddress)(combat);
 		Remember(NpcProgramId::HavenTrooper,identity,actor);
-		TrainerLog::Write("FROG stage=%s proc=%u id=%08X position=%.0f %.0f %.0f",stage,profile->proc,identity,spot.x,spot.y,spot.z);
+		TrainerLog::Write("FROG stage=%s id=%08X position=%.0f %.0f %.0f",stage,identity,spot.x,spot.y,spot.z);
 		return NpcSpawnStatus::Success;
 	}
 	return NpcSpawnStatus::ActorCaptureFailed;
@@ -2545,13 +2896,9 @@ static bool StillOwned(const SpawnRecord& record)
 	if (!node || !body) return false;
 	if (IsBoss(record.program))
 	{
-		const bool beauty = IsBeauty(record.program);
 		const auto program = static_cast<uint32_t>(record.program);
-		if (!octopusReady || (beauty && !Boss::beautyReady) || (record.program == NpcProgramId::Vamp && !Boss::vampReady) ||
-			(record.program == NpcProgramId::CryingWolfBeast && !Boss::wolfReady) ||
-			(record.program == NpcProgramId::ScreamingMantisBeast && !Boss::mantisReady) ||
-			(record.program == NpcProgramId::RagingRavenBeast && !Boss::ravenReady) ||
-			node == *Boss::stageActor ||
+		if (Compatibility::Issue(record.program) ||
+			(record.program == NpcProgramId::LaughingOctopusBeast && node == *Boss::stageActor) ||
 			record.identity == Boss::OriginalId(program) ||
 			Boss::FindActor(record.identity, program) != node || Boss::Body(node, record.identity, program) != body)
 			return false;
@@ -2600,7 +2947,7 @@ namespace Boss
 		if (*reinterpret_cast<const uintptr_t*>(body) != ActorVtable(static_cast<uint32_t>(profile))) return false;
 		const bool raven = profile == NpcProgramId::RagingRavenBeast;
 		const bool wolf = profile == NpcProgramId::CryingWolfBeast;
-		const auto combat = *reinterpret_cast<const uintptr_t*>(body + (wolf ? 0xE20 : vamp ? 0x4B70 : beauty ? 0x4750 : raven ? 0x42E8 : 0x42B0));
+		const auto combat = *reinterpret_cast<const uintptr_t*>(body + (wolf ? Layout::wolfStats : vamp ? Layout::vampStats : beauty ? Layout::beautyStats : raven ? Layout::ravenStats : Layout::octopusStats));
 		if (!combat) return false;
 		auto& life = *reinterpret_cast<int*>(combat + 0x314);
 		auto& psyche = *reinterpret_cast<int*>(combat + (vamp ? 0x324 : 0x31C));
@@ -2627,7 +2974,7 @@ namespace Boss
 			if (!beauty && !vamp && !raven && !wolf)
 			{
 				const auto owner = Body(FindActor(StageIdentity), StageIdentity, Program);
-				const auto stats = owner ? *reinterpret_cast<const uintptr_t*>(owner + 0x42B0) : 0;
+				const auto stats = owner ? *reinterpret_cast<const uintptr_t*>(owner + Layout::octopusStats) : 0;
 				if (stats)
 				{
 					setLife(0, *reinterpret_cast<const int*>(stats + 0x314));
@@ -2683,7 +3030,7 @@ namespace Boss
 		if (!ResolveDefeat(body, NpcProgramId::RagingRavenBeast)) return result;
 		// EB9690 tests these bits immediately after ED2AA0, before the
 		// next player tick can remove the defeated trainer copy.
-		*reinterpret_cast<uint32_t*>(body + 0x42B8) &= ~0x30000u;
+		*reinterpret_cast<uint32_t*>(body + Layout::ravenFlags) &= ~0x30000u;
 		return 0;
 	}
 
@@ -2723,65 +3070,73 @@ namespace Boss
 		originalDestroyWolf(node);
 	}
 
-	static bool InstallWolf()
+	static bool InstallWolf(HookGroup& hooks)
 	{
-		const auto ctor = FindAob("48 8D 05 ?? ?? ?? ?? 48 89 03 48 8D 8B 20 11 00 00 E8 ?? ?? ?? ?? 90 48 8D 8B 90 14 00 00");
-		auto hit = reinterpret_cast<void*>(FindAob("48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 50 48 8B 99 20 0E 00 00 33 ED 41 BE 01 00 00 00"));
-		auto cleanup = reinterpret_cast<void*>(FindAob("40 53 48 83 EC 20 48 8B D9 48 8B 89 98 00 00 00 48 85 C9 74 15 48 8B 01 BA 01 00 00 00 FF 10 48 C7 83 98 00 00 00 00 00 00 00"));
+		const auto ctor = Signature("Wolf.constructor", "48 8D 05 ?? ?? ?? ?? 48 89 03 48 8D 8B 20 11 00 00 E8 ?? ?? ?? ?? 90 48 8D 8B 90 14 00 00");
+		auto hit = reinterpret_cast<void*>(Signature("Wolf.damage", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 50 48 8B 99 ?? ?? 00 00 33 ED 41 BE 01 00 00 00"));
+		auto cleanup = reinterpret_cast<void*>(Signature("Wolf.destroy", "40 53 48 83 EC 20 48 8B D9 48 8B 89 98 00 00 00 48 85 C9 74 15 48 8B 01 BA 01 00 00 00 FF 10 48 C7 83 98 00 00 00 00 00 00 00"));
 		// Resolve the first call in Cloth_RemoveAllModelSimulations. The
 		// existing destructor already handles the final main-manager call.
-		const auto release = FindAob("40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B CB 48 83 C4 20 5B E9 ?? ?? ?? ??");
-		if (!ctor || !hit || !cleanup || !release) return false;
+		const auto release = Signature("Wolf.cloth", "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 8B CB 48 83 C4 20 5B E9 ?? ?? ?? ??");
+		if (!ctor || !cleanup || !release ||
+			!Field(reinterpret_cast<uintptr_t>(hit), 29, Layout::wolfStats, 0xD00, 0xF00)) return false;
 		const auto secondary = ReassembleRelativeTarget(release + 9, 1, 5);
-		if (!secondary || std::memcmp(reinterpret_cast<const void*>(secondary),
+		if (!Code(secondary) || std::memcmp(reinterpret_cast<const void*>(secondary),
 			"\x48\x8B\xD1\x48\x8B\x0D", 6)) return false;
 		removeSecondaryCloth = reinterpret_cast<Destroy>(secondary);
 		wolfVtable = ReassembleRelativeTarget(ctor, 3, 7);
-		if (MH_CreateHook(hit, &WolfDamage, reinterpret_cast<void**>(&originalWolfHit)) != MH_OK) return false;
-		if (MH_CreateHook(cleanup, &DestroyWolf, reinterpret_cast<void**>(&originalDestroyWolf)) == MH_OK)
-		{
-			if (MH_EnableHook(cleanup) == MH_OK && MH_EnableHook(hit) == MH_OK) return true;
-			MH_RemoveHook(cleanup);
-		}
-		MH_RemoveHook(hit);
-		return false;
+		if (!Data(wolfVtable)) return false;
+		return hooks.Add(hit, &WolfDamage, reinterpret_cast<void**>(&originalWolfHit)) &&
+			hooks.Add(cleanup, &DestroyWolf, reinterpret_cast<void**>(&originalDestroyWolf));
 	}
 
-	static bool InstallDamage(NpcProgramId profile)
+	static bool InstallDamage(HookGroup& hooks, NpcProgramId profile)
 	{
 		if (profile == NpcProgramId::RagingRavenBeast)
 		{
-			auto site = reinterpret_cast<void*>(FindAob("40 53 55 56 57 41 54 41 56 41 57 48 83 EC 60 8B 81 B8 42 00 00 4D 8B F0 48 8B A9 E8 42 00 00 44 8B E0"));
-			if (!site || MH_CreateHook(site, &RavenDamage, reinterpret_cast<void**>(&originalRavenHit)) != MH_OK)
-				return false;
-			if (MH_EnableHook(site) == MH_OK) return true;
-			MH_RemoveHook(site);
-			return false;
+			auto site = reinterpret_cast<void*>(Signature("Raven.damage", "40 53 55 56 57 41 54 41 56 41 57 48 83 EC 60 8B 81 ?? ?? 00 00 4D 8B F0 48 8B A9 ?? ?? 00 00 44 8B E0 0F BA F0 09 41 C1 EC 09 89 81 ?? ?? 00 00"));
+			uint32_t written{};
+			const auto hit = reinterpret_cast<uintptr_t>(site);
+			return Field(hit, 27, Layout::ravenStats, 0x4200, 0x4400) &&
+				Field(hit, 17, Layout::ravenFlags, 0x4200, 0x4400, 4) &&
+				Field(hit, 44, written, 0x4200, 0x4400, 4) && written == Layout::ravenFlags &&
+				Layout::ravenFlags < Layout::ravenStats &&
+				hooks.Add(site, &RavenDamage, reinterpret_cast<void**>(&originalRavenHit));
 		}
 		const bool vamp = profile == NpcProgramId::Vamp;
 		const bool beauty = IsBeauty(profile);
 		const auto target = vamp ?
-			FindAob("48 89 5C 24 10 48 89 6C 24 18 56 57 41 54 41 56 41 57 48 81 EC 80 00 00 00 48 8B 99 70 4B 00 00 48 8B E9") :
+			Signature("Vamp.damage", "48 89 5C 24 10 48 89 6C 24 18 56 57 41 54 41 56 41 57 48 81 EC 80 00 00 00 48 8B 99 ?? ?? 00 00 48 8B E9") :
 			beauty ?
-			FindAob("48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 56 41 57 48 83 EC 20 48 8B A9 50 47 00 00 BE 01 00 00 00") :
-			FindAob("48 89 5C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 D9 48 81 EC C0 00 00 00 4C 8B B1 B0 42 00 00");
-		if (!target) return false;
-		if (!beauty && !vamp)
+			Signature("Beauty.damage", "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 56 41 57 48 83 EC 20 48 8B A9 ?? ?? 00 00 BE 01 00 00 00") :
+			Signature("Octopus.damage", "48 89 5C 24 20 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 D9 48 81 EC C0 00 00 00 4C 8B B1 ?? ?? 00 00");
+		if (beauty)
 		{
-			const auto hp = target + 0xD66, psy = target + 0xBF2;
-			if (*reinterpret_cast<const uint8_t*>(hp) != 0xE8 || *reinterpret_cast<const uint8_t*>(psy) != 0xE8) return false;
-			setLife = reinterpret_cast<SetBar>(ReassembleRelativeTarget(hp, 1, 5));
-			setPsyche = reinterpret_cast<SetBar>(ReassembleRelativeTarget(psy, 1, 5));
+			uint32_t stats{};
+			if (!Field(target, 27, stats, 0x4600, 0x4800) || stats != Layout::beautyStats) return false;
+		}
+		else if (vamp)
+		{
+			if (!Field(target, 28, Layout::vampStats, 0x4A00, 0x4C00)) return false;
+		}
+		else
+		{
+			const auto hp = Signature("Octopus.lifeBar", "41 8B 96 14 03 00 00 41 83 CC 20 33 C9 E8 ?? ?? ?? ?? 41 F6 C4 28");
+			const auto psy = Signature("Octopus.psycheBar", "41 8B 96 1C 03 00 00 41 83 CC 08 33 C9 E8 ?? ?? ?? ?? 44 8B 45 ?? 45 85 C0");
+			if (!Field(target, 31, Layout::octopusStats, 0x4200, 0x4400) ||
+				!Together(target, hp) || !Together(target, psy)) return false;
+			const auto lifeBar = ReassembleRelativeTarget(hp + 13, 1, 5);
+			const auto psycheBar = ReassembleRelativeTarget(psy + 13, 1, 5);
+			if (!Code(lifeBar) || !Code(psycheBar) || lifeBar == psycheBar) return false;
+			setLife = reinterpret_cast<SetBar>(lifeBar);
+			setPsyche = reinterpret_cast<SetBar>(psycheBar);
 		}
 		auto address = reinterpret_cast<void*>(target);
 		const auto hook = vamp ? reinterpret_cast<void*>(&VampDamage) :
 			beauty ? reinterpret_cast<void*>(&BeautyDamage) : reinterpret_cast<void*>(&BeastDamage);
 		auto original = vamp ? reinterpret_cast<void**>(&originalVampHit) :
 			beauty ? reinterpret_cast<void**>(&originalBeautyHit) : reinterpret_cast<void**>(&originalBeastHit);
-		if (MH_CreateHook(address, hook, original) != MH_OK) return false;
-		if (MH_EnableHook(address) == MH_OK) return true;
-		MH_RemoveHook(address);
-		return false;
+		return hooks.Add(address, hook, original);
 	}
 }
 
@@ -2803,6 +3158,7 @@ static bool MoveActor(uintptr_t body, const Boss::Point& spot)
 
 static bool HasVitals(uintptr_t body, uintptr_t combatOffset, uintptr_t psycheOffset)
 {
+	if (!combatOffset || !IsReadableRange(body + combatOffset, sizeof(uintptr_t))) return false;
 	const auto stats = *reinterpret_cast<const uintptr_t*>(body + combatOffset);
 	return stats && IsReadableCommittedAddress(stats + 0x314) && IsReadableCommittedAddress(stats + psycheOffset + 3) &&
 		*reinterpret_cast<const int*>(stats + 0x314) > 0 && *reinterpret_cast<const int*>(stats + psycheOffset) > 0;
@@ -2837,7 +3193,7 @@ bool GuardVampMotion(uintptr_t motion, float deltaTime, void (__fastcall* update
 		*reinterpret_cast<const uint64_t*>(body + 0x10) != handle ||
 		*reinterpret_cast<const int*>(body + 0x4B60) != 1 ||
 		*reinterpret_cast<const uintptr_t*>(motion + 0x198) != body + 0x540 ||
-		!HasVitals(body, 0x4B70, 0x324)) return false;
+		!HasVitals(body, Layout::vampStats, 0x324)) return false;
 
 	// +9A05A0 uses bit 36 to enter +99D510. The latter clips against
 	// walls and resolves ground contact using the current capsule size.
@@ -2868,7 +3224,7 @@ static void RecoverOriginalVamp(uintptr_t body, uintptr_t motion)
 		original = { originalVampHandle, body, Boss::vampVtable, Boss::VampIdentity, NpcProgramId::Vamp };
 		falling = 0;
 	}
-	if (!vampCollisionAssist.load(std::memory_order_relaxed) || !body || !teleportMotion || !HasVitals(body, 0x4B70, 0x324))
+	if (!vampCollisionAssist.load(std::memory_order_relaxed) || !body || !teleportMotion || !HasVitals(body, Layout::vampStats, 0x324))
 	{
 		falling = 0;
 		original.stall = {};
@@ -3003,7 +3359,7 @@ static void MaintainActors(uintptr_t motion)
 		}
 		if (!record.retire && (!mantis || Boss::ActiveMantis()))
 		{
-			const auto stats = *reinterpret_cast<const uintptr_t*>(record.body + (mantis ? 0x42B8 : wolf ? 0xE20 : vamp ? 0x4B70 : raven ? 0x42E8 : 0x4750));
+			const auto stats = *reinterpret_cast<const uintptr_t*>(record.body + (mantis ? Layout::mantisStats : wolf ? Layout::wolfStats : vamp ? Layout::vampStats : raven ? Layout::ravenStats : Layout::beautyStats));
 			if (!stats || !IsReadableCommittedAddress(stats + 0x314) || !IsReadableCommittedAddress(stats + (vamp ? 0x32B : 0x323)))
 				continue;
 			const auto depleted = [stats](uintptr_t offset) {
@@ -3045,7 +3401,7 @@ static void MaintainActors(uintptr_t motion)
 // needs an explicit encounter and phase check. Never add it to spawned[].
 static uintptr_t TeleportOriginal(const char* stage)
 {
-	if (!octopusReady) return 0;
+	if (Compatibility::coreIssue) return 0;
 	if (!std::memcmp(stage, "s05a20l", 8))
 	{
 		if (const auto beauty = Boss::ActiveBeauty(Boss::MantisBeautyProgram)) return beauty;
@@ -3060,25 +3416,25 @@ static uintptr_t TeleportOriginal(const char* stage)
 	{
 		if (const auto beauty = Boss::ActiveBeauty(Boss::RavenBeautyProgram)) return beauty;
 		const auto body = Boss::ActiveRavenBody();
-		return body && HasVitals(body, 0x42E8, 0x31C) ? body : 0;
+		return body && HasVitals(body, Layout::ravenStats, 0x31C) ? body : 0;
 	}
 	if (!std::memcmp(stage, "s04a60l", 8) && Boss::vampReady)
 	{
 		const auto body = Boss::ActiveVampBody();
-		return body && HasVitals(body, 0x4B70, 0x324) ? body : 0;
+		return body && HasVitals(body, Layout::vampStats, 0x324) ? body : 0;
 	}
 	if (std::memcmp(stage, "s02a50l", 8)) return 0;
+	if (const auto beauty = Boss::ActiveBeauty(Boss::BeautyProgram)) return beauty;
+	if (!octopusReady || !*Boss::stageActor) return 0;
 	const auto owner = *Boss::stageActor;
-	if (!owner && !Boss::beautyReady) return 0;
-	const auto program = owner ? Boss::Program : Boss::BeautyProgram;
+	const auto program = Boss::Program;
 	const auto id = Boss::OriginalId(program);
 	const auto node = Boss::FindActor(id, program);
 	if (owner && node != owner) return 0;
 	const auto body = Boss::Body(node, id, program);
 	if (!body || *reinterpret_cast<const uint64_t*>(body + 0x10) != *reinterpret_cast<const uint64_t*>(node + 0x30))
 		return 0;
-	if (!owner && *reinterpret_cast<const int*>(body + 0x4850) != 1) return 0;
-	return HasVitals(body, owner ? 0x42B0 : 0x4750, 0x31C) ? body : 0;
+	return HasVitals(body, Layout::octopusStats, 0x31C) ? body : 0;
 }
 
 static NpcSpawnStatus TeleportToPlayer(uintptr_t motion)
@@ -3100,7 +3456,7 @@ static NpcSpawnStatus TeleportToPlayer(uintptr_t motion)
 		// Give the original first choice, including when there are zero copies.
 		auto* record = original && !i ? nullptr : &spawned[i - (original ? 1 : 0)];
 		if (record && (record->retire || !StillOwned(*record) ||
-			(record->program == NpcProgramId::HavenTrooper && !HasVitals(record->body,0x42B0,0x31C)))) continue;
+			(record->program == NpcProgramId::HavenTrooper && !HasVitals(record->body,Layout::soldierStats,0x31C)))) continue;
 		const auto body = record ? record->body : original;
 		if (*reinterpret_cast<const uintptr_t*>(body) == Boss::mantisVtable)
 		{
@@ -3171,42 +3527,124 @@ static NpcSpawnStatus DeleteSpawned()
 	return tracked ? NpcSpawnStatus::DeletePending : NpcSpawnStatus::Deleted;
 }
 
+// Evaluate dependencies once. A new enabled row has no access until its
+// requirements are registered below and its native command validates.
+static const char* ScriptIssue(NpcProgramId program, const char* stage);
+
+static bool InstallPatrol()
+{
+	const auto ctor = Signature("FROG.constructor", "48 8D 05 ?? ?? ?? ?? 48 89 03 48 8D 8B 80 E9 00 00 48 89 BB 30 E8 00 00 89 BB 38 E8 00 00");
+	const auto begin = Signature("FROG.patrol", "40 57 48 83 EC 20 48 8B 01 48 8B F9 FF 90 48 02 00 00 48 8B 07 48 8B CF FF 90 B8 01 00 00 F6 87 ?? ?? 00 00 10 48 8B CF 74 ?? 48 8B 07");
+	if (!ctor || !Field(begin, 32, Layout::patrolFlags, 0xB000, 0xC000, 4)) return false;
+	const auto table = ReassembleRelativeTarget(ctor, 3, 7);
+	if (!Data(table, 0x200)) return false;
+	const auto slots = reinterpret_cast<const uintptr_t*>(table);
+	if (std::count(slots, slots + 0x200 / sizeof(uintptr_t), begin) != 1) return false;
+	Pmc::frogVtable = table;
+	Pmc::beginPatrol = reinterpret_cast<Pmc::BeginPatrol>(begin);
+	return true;
+}
+
 bool Install(uintptr_t stateSlot)
 {
+	using namespace Compatibility;
+	using Id = NpcProgramId;
+	coreIssue = "The game executable or player state could not be verified.";
+	if (!InspectGame() || !Data(stateSlot)) return false;
 	playerStateSlot = stateSlot;
 	constexpr auto runGclScriptSig = "48 89 5C 24 08 57 48 83 EC 20 48 8B C2 48 8B D9 48 8B C8 41 8B D0";
 	constexpr auto registerActorSig = "40 53 56 41 54 48 83 EC 20 48 89 7C 24 48 48 8D 41 28 48 8B DA";
-	constexpr auto restoreActorVitalsSig = "40 53 48 83 EC 20 8B 81 18 03 00 00 48 8B D9 8B 91 20 03 00 00";
-	runGclScriptAddress = FindAob(runGclScriptSig);
-	if (!stateSlot || !runGclScriptAddress) return false;
-	teleportMotion = reinterpret_cast<TeleportMotion>(FindAob(
-		"48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 8B F2 48 8B D9 E8 ?? ?? ?? ?? 48 83 A3 80 01 00 00 F7"));
+	constexpr auto restoreActorVitalsSig = "40 53 48 83 EC 20 8B 81 18 03 00 00 48 8B D9 8B 91 20 03 00 00 89 81 14 03 00 00 8B 81 28 03 00 00 89 81 24 03 00 00 48 8B 41 30 89 91 1C 03 00 00";
+	runGclScriptAddress = Signature("GCL.run", runGclScriptSig);
+	coreIssue = "The stage script dispatcher is unavailable.";
+	if (!runGclScriptAddress) return false;
+	teleportMotion = reinterpret_cast<TeleportMotion>(Signature("NPC.teleport", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 8B F2 48 8B D9 E8 ?? ?? ?? ?? 48 83 A3 80 01 00 00 F7"));
 	TrainerLog::Write("NPC teleport and recovery available=%d", teleportMotion != nullptr);
-	const auto lookup = FindAob("E8 ?? ?? ?? ?? 8B FB 4C 8B C0 81 E7 FF 7F 00 00 48 FF CF 48 8B 08 48 8D 3C B9");
+	const auto lookup = Signature("GCL.lookup", "E8 ?? ?? ?? ?? 8B FB 4C 8B C0 81 E7 FF 7F 00 00 48 FF CF 48 8B 08 48 8D 3C B9");
 	const auto table = lookup ? ReassembleRelativeTarget(lookup, 1, 5) : 0;
-	if (!table || std::memcmp(reinterpret_cast<void*>(table + 13), "\x48\x8D\x1D", 3)) return false;
-	procedures = reinterpret_cast<const ProcedureTable*>(ReassembleRelativeTarget(table + 13, 3, 7));
-	requestDestroy = reinterpret_cast<RequestDestroy>(FindAob("40 57 48 83 EC 20 48 8B F9 48 B8 FF FF FF FF FF FF 0F 00 48 23 F8 0F 84 ?? ?? ?? ?? 48 39 4F 30 74 20"));
-	octopusReady = requestDestroy && Boss::Install() && Boss::InstallDamage(NpcProgramId::LaughingOctopusBeast);
-	Boss::beautyReady = octopusReady && Boss::InstallBeauty() && Boss::InstallDamage(NpcProgramId::LaughingOctopusBeauty);
-	const bool bossBarReady = octopusReady && Boss::InstallBossBar();
-	const bool fragmentGuardReady = bossBarReady && Boss::ResolveRenderSlots() && Boss::InstallFragmentGuard();
-	Boss::vampReady = fragmentGuardReady && Boss::InstallVamp() && Boss::InstallDamage(NpcProgramId::Vamp);
-	Boss::ravenReady = fragmentGuardReady && Boss::InstallRaven() && Boss::InstallDamage(NpcProgramId::RagingRavenBeast);
-	Boss::wolfReady = bossBarReady && teleportMotion && Boss::firstSlot && Boss::slotsInitialized && Boss::InstallWolf();
-	Boss::mantisReady = bossBarReady && teleportMotion && Boss::firstSlot && Boss::slotsInitialized && Boss::InstallMantis();
-	const bool mantisAim = Boss::mantisReady && Boss::InstallMantisAim();
-	const bool mantisPuppet = Boss::mantisReady && Boss::InstallMantisPuppet();
-	TrainerLog::Write("Mantis doll targeting=%d puppet physics=%d", mantisAim, mantisPuppet);
-	registerActorAddress = FindAob(registerActorSig);
-	restoreActorVitalsAddress = FindAob(restoreActorVitalsSig);
-	pmcReady = registerActorAddress && restoreActorVitalsAddress && Pmc::Install();
-	const auto frogCtor = FindAob("48 8D 05 ?? ?? ?? ?? 48 89 03 48 8D 8B 80 E9 00 00 48 89 BB 30 E8 00 00 89 BB 38 E8 00 00");
-	if (pmcReady && octopusReady && teleportMotion && frogCtor)
-		Pmc::frogVtable = ReassembleRelativeTarget(frogCtor, 3, 7);
-	TrainerLog::Write("Wolf=%d FROG=%d Mantis=%d", Boss::wolfReady, !!Pmc::frogVtable, Boss::mantisReady);
-	TrainerLog::Write("Spawn profiles: Beast=%d Beauty=%d Raven=%d Vamp=%d PMC=%d", octopusReady, Boss::beautyReady, Boss::ravenReady, Boss::vampReady, pmcReady);
-	return pmcReady || octopusReady;
+	const auto tableLoad = LocalSignature("GCL.table", table,
+		{0x48,0x8D,0x1D,-1,-1,-1,-1,0x74,-1,0x48,0x8D,0x4C,0x24,0x40,0xE8,-1,-1,-1,-1,0x0F,0x10,0x0D});
+	coreIssue = "The stage procedure table could not be verified.";
+	if (!tableLoad) return false;
+	procedures = reinterpret_cast<const ProcedureTable*>(ReassembleRelativeTarget(tableLoad, 3, 7));
+	if (!Data(reinterpret_cast<uintptr_t>(procedures), sizeof(ProcedureTable))) return false;
+	requestDestroy = reinterpret_cast<RequestDestroy>(Signature("NPC.destroy", "40 57 48 83 EC 20 48 8B F9 48 B8 FF FF FF FF FF FF 0F 00 48 23 F8 0F 84 ?? ?? ?? ?? 48 39 4F 30 74 20"));
+	coreIssue = "NPC cleanup is unavailable. Spawning disabled.";
+	if (!requestDestroy) return false;
+	// Each group returns a stable failure label. A missing optional signature
+	// cannot poison a subsequent independent group.
+	const auto test = [](const char* label, auto fn) -> const char* {
+		missing = nullptr;
+		HookGroup hooks;
+		bool ready{};
+		if constexpr (std::is_invocable_v<decltype(fn), HookGroup&>) ready = fn(hooks);
+		else ready = fn();
+		if (Check(label, ready && hooks.Commit(label))) return nullptr;
+		return missing ? missing : label;
+	};
+	const char* teleport = teleportMotion ? nullptr : "NPC.teleport";
+	const auto gcl = test("GCL actor state", Boss::InstallGclState);
+	const auto registry = gcl ? gcl : test("Boss registry and child effects", Boss::InstallRegistry);
+	const auto octopus = registry ? registry : test("Octopus combat and cleanup", [](HookGroup& hooks) {
+		return Boss::InstallOctopus(hooks) && Boss::InstallDamage(hooks, Id::LaughingOctopusBeast);
+	});
+	octopusReady = !octopus;
+	const auto beauty = registry ? registry : test("Beauty HUD and damage", [](HookGroup& hooks) {
+		return Boss::InstallBeauty(hooks) && Boss::InstallDamage(hooks, Id::LaughingOctopusBeauty);
+	});
+	Boss::beautyReady = !beauty;
+	const auto bar = registry ? registry : test("Boss health bar", Boss::InstallBossBar);
+	const auto slots = bar ? bar : test("Render slots", Boss::ResolveRenderSlots);
+	const auto fragments = slots ? slots : test("Fragment guard", Boss::InstallFragmentGuard);
+	const auto vamp = fragments ? fragments : teleport ? teleport : test("Vamp cleanup and damage", [](HookGroup& hooks) {
+		return Boss::InstallVamp(hooks) && Boss::InstallDamage(hooks, Id::Vamp);
+	});
+	Boss::vampReady = !vamp;
+	const auto raven = fragments ? fragments : test("Raven combat and damage", [](HookGroup& hooks) {
+		return Boss::InstallRaven(hooks) && Boss::InstallDamage(hooks, Id::RagingRavenBeast);
+	});
+	Boss::ravenReady = !raven;
+	const auto wolf = slots ? slots : teleport ? teleport : test("Wolf combat and cleanup", Boss::InstallWolf);
+	Boss::wolfReady = !wolf;
+	const auto mantis = slots ? slots : teleport ? teleport : test("Mantis targeting and physics", [](HookGroup& hooks) {
+		return Boss::InstallMantis(hooks) && Boss::InstallMantisAim(hooks) && Boss::InstallMantisPuppet(hooks);
+	});
+	Boss::mantisReady = !mantis;
+
+	const auto soldiers = test("Soldier registration and cleanup", [&](HookGroup& hooks) {
+		registerActorAddress = Signature("Soldier.register", registerActorSig);
+		restoreActorVitalsAddress = Signature("Soldier.vitals", restoreActorVitalsSig);
+		return registerActorAddress && restoreActorVitalsAddress && Pmc::Install(hooks);
+	});
+	pmcReady = !soldiers;
+	const auto frog = soldiers ? soldiers : gcl ? gcl : teleport ? teleport : test("FROG patrol", InstallPatrol);
+	bool any = false;
+	for (size_t i = 0; i < IM_ARRAYSIZE(g_NpcDefinitions); ++i)
+	{
+		const auto& npc = g_NpcDefinitions[i];
+		auto& issue = issues[i];
+		issue = "No compatibility checks registered.";
+		if (!npc.hasSpawnProfile) continue;
+		switch (npc.programId)
+		{
+		case Id::SouthAmericaPMC: issue = soldiers; break;
+		case Id::HavenTrooper: issue = frog; break;
+		case Id::LaughingOctopusBeast: issue = octopus; break;
+		case Id::Vamp: issue = vamp; break;
+		case Id::RagingRavenBeast: issue = raven; break;
+		case Id::CryingWolfBeast: issue = wolf; break;
+		case Id::ScreamingMantisBeast: issue = mantis; break;
+		default:
+			if (IsBeauty(npc.programId))
+				issue = beauty ? beauty : Data(Boss::ActorVtable(static_cast<uint32_t>(npc.programId))) ?
+					nullptr : "Beauty constructor";
+			break;
+		}
+		TrainerLog::Write("NPC profile [%s] %s%s", npc.name, issue ? "DISABLED " : "OK", issue ? issue : "");
+		any |= !issue;
+	}
+	coreIssue = nullptr;
+	return any;
 }
 
 static NpcSpawnStatus Dispatch(uintptr_t motion, const Request& request)
@@ -3215,6 +3653,14 @@ static NpcSpawnStatus Dispatch(uintptr_t motion, const Request& request)
 	PruneRecords();
 	if (request.program == NpcProgramId::DeleteSpawned) return DeleteSpawned();
 	if (request.program == NpcProgramId::TeleportToPlayer) return TeleportToPlayer(motion);
+	if (Compatibility::Issue(request.program)) return NpcSpawnStatus::UnsupportedSpawnProfile;
+	char stage[9]{};
+	if (!CurrentStage(stage)) return NpcSpawnStatus::WrongEncounter;
+	if (const auto error = ScriptIssue(request.program, stage))
+	{
+		TrainerLog::Write("NPC script rejected program=%06X %s", static_cast<unsigned>(request.program), error);
+		return NpcSpawnStatus::UnsupportedSpawnProfile;
+	}
 	if (tracked >= TrainerLimit(request.program)) return NpcSpawnStatus::SpawnLimitReached;
 	const auto player = reinterpret_cast<const float*>(motion + 0x10);
 	float dx = 1, dz = 0;
@@ -3227,16 +3673,11 @@ static NpcSpawnStatus Dispatch(uintptr_t motion, const Request& request)
 	if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return NpcSpawnStatus::PlayerUnavailable;
 	uint32_t id = ++nextId & 0xFFFFFF;
 	if (!id) id = ++nextId & 0xFFFFFF;
-	if (IsBoss(request.program) && octopusReady && (request.program != NpcProgramId::Vamp || Boss::vampReady) &&
-		(request.program != NpcProgramId::CryingWolfBeast || Boss::wolfReady) &&
-		(request.program != NpcProgramId::ScreamingMantisBeast || Boss::mantisReady) &&
-		(request.program != NpcProgramId::RagingRavenBeast || Boss::ravenReady) &&
-		(!IsBeauty(request.program) || (Boss::beautyReady && Boss::ActorVtable(static_cast<uint32_t>(request.program)))))
+	if (IsBoss(request.program))
 		return Boss::Spawn(request.program, request.program == NpcProgramId::ScreamingMantisBeast ? 0x01000000u | id : id, x, y, z, motion);
 	if (request.program == NpcProgramId::HavenTrooper && Pmc::frogVtable)
 	{
-		char stage[9]{};
-		if (tracked >= SpawnLimit-1 && CurrentStage(stage) && TeleportOriginal(stage)) return NpcSpawnStatus::SpawnLimitReached;
+		if (tracked >= SpawnLimit-1 && TeleportOriginal(stage)) return NpcSpawnStatus::SpawnLimitReached;
 		return Pmc::SpawnFrog(0x01000000u | id, x, z, motion);
 	}
 	if (request.program == NpcProgramId::SouthAmericaPMC && pmcReady)
@@ -3290,10 +3731,32 @@ static bool CurrentStage(char (&name)[9])
 	__except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
+// Read-only. The caller has already checked the boss encounter. Soldiers
+// resolve their stage-specific templates here for both preview and dispatch.
+static const char* ScriptIssue(NpcProgramId program, const char* stage)
+{
+	if (!stage || !*stage) return "Waiting for gameplay.";
+	if (program == NpcProgramId::HavenTrooper)
+	{
+		const auto profile = Pmc::FrogStage(stage);
+		if (!profile) return "Requires a FROG squad in s01a40l, s02a50l, s02a60l, s04a30l, s05a10l or s05a20l.";
+		uint8_t script[256]{};
+		return Pmc::FrogCommand(*profile, script) ? nullptr : "FROG spawn command missing, changed or ambiguous.";
+	}
+	if (program == NpcProgramId::SouthAmericaPMC)
+	{
+		if (std::strcmp(stage, "s02a10l")) return "Requires Cove Valley.";
+		return Pmc::CoveValleyCall() ? nullptr : "PMC call or procedure missing, changed or ambiguous.";
+	}
+	BossCommands commands{};
+	return ResolveBossCommands(program, commands);
+}
+
 // Preview only. The player update repeats stage, capacity and owner checks.
 static const char* Unavailable(const NpcDefinition& npc, const char* stage)
 {
 	if (!npc.hasSpawnProfile) return "No spawn profile yet.";
+	if (const auto issue = Compatibility::Issue(npc.programId)) return issue;
 	if (!*stage) return "Waiting for gameplay.";
 	__try
 	{
@@ -3301,23 +3764,15 @@ static const char* Unavailable(const NpcDefinition& npc, const char* stage)
 		{
 		case NpcProgramId::HavenTrooper:
 		{
-			const auto profile = Pmc::FrogStage(stage);
-			if (!profile) return "Requires a FROG squad in s01a40l, s02a50l, s02a60l, s04a30l, s05a10l or s05a20l.";
 			if (!Pmc::frogVtable) return "FROG hooks unavailable.";
-			uint8_t script[256]{};
-			if (!Pmc::FrogCommand(*profile, script)) return "Stage soldier command does not match.";
+			if (const auto issue = ScriptIssue(npc.programId, stage)) return issue;
 			if (!Pmc::FrogController()) return "Requires a live FROG squad with a free slot.";
 			return nullptr;
 		}
 		case NpcProgramId::SouthAmericaPMC:
 		{
 			if (!pmcReady) return "PMC hooks unavailable.";
-			if (std::strncmp(stage, "s02", 3)) return "Requires Cove Valley.";
-			size_t size{};
-			const auto code = Procedure(661, size);
-			constexpr uint8_t pattern[]{0xC9,0x2B,0x08,0x08,0x06,0xBE,0x4B,0xA6};
-			return code && std::search(code,code+size,std::begin(pattern),std::end(pattern)) != code+size ?
-				nullptr : "Requires Cove Valley.";
+			return ScriptIssue(npc.programId, stage);
 		}
 		case NpcProgramId::ScreamingMantisBeast:
 			return !std::strcmp(stage,"s05a20l") && Boss::ActiveMantis() ? nullptr : "Requires the Screaming Mantis Beast fight.";
@@ -3336,8 +3791,7 @@ static const char* Unavailable(const NpcDefinition& npc, const char* stage)
 		case NpcProgramId::LaughingOctopusBeast:
 			return !std::strcmp(stage,"s02a50l") && octopusReady && *Boss::stageActor ? nullptr : "Requires the Octopus Beast fight.";
 		case NpcProgramId::LaughingOctopusBeauty:
-			return !std::strcmp(stage,"s02a50l") && Boss::beautyReady && !*Boss::stageActor &&
-				Boss::FindActor(Boss::BeautyIdentity,Boss::BeautyProgram) ? nullptr : "Requires the Octopus Beauty fight.";
+			return !std::strcmp(stage,"s02a50l") && Boss::ActiveBeauty(Boss::BeautyProgram) ? nullptr : "Requires the Octopus Beauty fight.";
 		default: return "No spawn profile yet.";
 		}
 	}
@@ -3366,6 +3820,14 @@ void RefreshPreview()
 	{
 		const auto& row = g_NpcDefinitions[i];
 		next.reasons[i] = Unavailable(row, next.stage);
+		if (!next.reasons[i] && IsBoss(row.programId))
+		{
+			__try { next.reasons[i] = ScriptIssue(row.programId, next.stage); }
+			__except (EXCEPTION_EXECUTE_HANDLER) { next.reasons[i] = "Stage script unavailable during loading."; }
+		}
+		if (row.hasSpawnProfile && next.reasons[i] && !Compatibility::Issue(row.programId) &&
+			(next.reasons[i] != previewResult.reasons[i] || std::strcmp(next.stage, previewResult.stage)))
+			TrainerLog::Write("NPC preview [%s] %s", row.name, next.reasons[i]);
 		if (next.reasons[i]) continue;
 		if (next.first < 0) next.first = i;
 		if (IsBoss(row.programId)) next.hasBoss = true;
@@ -3406,6 +3868,15 @@ void DrawTab(float scale)
 	if (!ImGui::BeginTabItem("Actors")) return;
 	align_text(nullptr, TextAlignment::BeginTabNoHotkeys);
 	ImGui::TextUnformatted("NPC Spawner");
+	if (Compatibility::changedBuild)
+		ImGui::TextWrapped("%s Compatibility checks are active.", Compatibility::changedBuild);
+	if (Compatibility::coreIssue)
+	{
+		ImGui::TextWrapped("%s", Compatibility::coreIssue);
+		align_text(nullptr, TextAlignment::EndTab);
+		ImGui::EndTabItem();
+		return;
+	}
 	ImGui::Separator();
 	static int selected = 3;
 	static float distance = 1500;
@@ -3455,7 +3926,11 @@ void DrawTab(float scale)
 			}
 			ImGui::EndDisabled();
 			if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-				ImGui::SetTooltip("%s\n%s", row.act, reasons[i] ? reasons[i] : "Available here");
+			{
+				if (row.hasSpawnProfile && Compatibility::Issue(row.programId))
+					ImGui::SetTooltip("%s\nCompatibility check failed: %s", row.act, reasons[i]);
+				else ImGui::SetTooltip("%s\n%s", row.act, reasons[i] ? reasons[i] : "Available here");
+			}
 		}
 		TrainerLayout::EndRememberedCombo();
 	}
@@ -3511,7 +3986,9 @@ void DrawTab(float scale)
 				"Applies to the original and copies. Turn off for native movement and manual teleport only.");
 	}
 	if (!teleportMotion) ImGui::TextDisabled("Teleport and fall recovery unavailable for this game build.");
-	if (!correctStage) ImGui::TextWrapped("%s", reasons[selected]);
+	if (npc.hasSpawnProfile && Compatibility::Issue(npc.programId))
+		ImGui::TextWrapped("Compatibility check failed: %s", reasons[selected]);
+	else if (!correctStage) ImGui::TextWrapped("%s", reasons[selected]);
 	else if (atLimit)
 		ImGui::TextWrapped("Spawn limit reached. Remove spawned NPCs to free slots.");
 	else if (frog)
