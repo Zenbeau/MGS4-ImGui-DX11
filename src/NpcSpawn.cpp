@@ -30,6 +30,7 @@ enum class NpcProgramId : uint32_t
 {
 	DeleteSpawned = 0,
 	TeleportToPlayer = 0xFFFFFFFF,
+	RecoverDuel = 0xFFFFFFFE,
 	MiddleEastMilitia = 0x1AD855,
 	MiddleEastOperator = 0xCE46A1,
 	MiddleEastPMC = 0x3E2D3E,
@@ -45,6 +46,7 @@ enum class NpcProgramId : uint32_t
 	Vamp = 0x0CC1D6,
 	ScreamingMantisBeast = 0x909CEA,
 	ScreamingMantisBeauty = 0x281DAE,
+	LiquidOcelot = 0xBD54F2,
 	HavenTrooper = 0xD0B817,
 	EventHavenTrooper = 0x2E5617,
 	EventPoweredSuitSoldier = 0xC4B5EB,
@@ -76,6 +78,7 @@ static constexpr NpcDefinition g_NpcDefinitions[] =
 	{ "Act 4 - Shadow Moses", "Vamp", NpcProgramId::Vamp, true },
 	{ "Act 5 - Outer Haven", "Screaming Mantis (Beast)", NpcProgramId::ScreamingMantisBeast, true },
 	{ "Act 5 - Outer Haven", "Screaming Mantis (Beauty)", NpcProgramId::ScreamingMantisBeauty, true },
+	{ "Act 5 - Outer Haven", "Liquid Ocelot", NpcProgramId::LiquidOcelot, true },
 	{ "Acts 1, 2, 4 and 5", "FROG Soldier", NpcProgramId::HavenTrooper, true },
 	{ "Event / Other", "Event Haven Trooper", NpcProgramId::EventHavenTrooper, false },
 	{ "Event / Other", "Powered Suit Soldier", NpcProgramId::EventPoweredSuitSoldier, false },
@@ -106,6 +109,10 @@ enum class NpcSpawnStatus : uint32_t
 	Teleported,
 	NothingToTeleport,
 	RenderCapacityLow,
+	LiquidRecoveryRequested,
+	NoDuelRecovery,
+	SnakeRecoveryRequested,
+	BothRecoveryRequested,
 };
 
 struct Request
@@ -140,6 +147,7 @@ struct SpawnRecord
 		unsigned samples{};
 	} stall{};
 	RavenActions raven{};
+	int liquidLife{}, liquidBaseline{};
 };
 static constexpr size_t MaxManagerSlots = 1024;
 static constexpr size_t RegistrySize = 1024;
@@ -165,7 +173,8 @@ static constexpr bool IsBeauty(NpcProgramId program)
 
 static constexpr bool IsBoss(NpcProgramId program)
 {
-	return program == NpcProgramId::ScreamingMantisBeast || program == NpcProgramId::CryingWolfBeast || program == NpcProgramId::Vamp ||
+	return program == NpcProgramId::LiquidOcelot ||
+		program == NpcProgramId::ScreamingMantisBeast || program == NpcProgramId::CryingWolfBeast || program == NpcProgramId::Vamp ||
 		program == NpcProgramId::RagingRavenBeast ||
 		program == NpcProgramId::LaughingOctopusBeast || IsBeauty(program);
 }
@@ -327,9 +336,21 @@ namespace Compatibility
 		const auto fn = Code(anchor) ? RtlLookupFunctionEntry(anchor, &base, nullptr) : nullptr;
 		uintptr_t found{};
 		if (fn && base == moduleBase && Code(base + fn->BeginAddress) && Code(base + fn->EndAddress - 1) &&
-			fn->EndAddress > fn->BeginAddress && pattern.size() && pattern.size() <= fn->EndAddress - fn->BeginAddress)
+			fn->EndAddress > fn->BeginAddress && pattern.size())
 		{
-			const auto last = base + fn->EndAddress - pattern.size();
+			auto end = base + fn->EndAddress;
+			// Include contiguous chained unwind ranges (e.g. Liquid's update
+			// epilogue) only while they belong to the same parent routine.
+			for (unsigned i = 0; i < 16 && Together(anchor, end); ++i)
+			{
+				DWORD64 nextBase{};
+				const auto next = RtlLookupFunctionEntry(end, &nextBase, nullptr);
+				if (!next || nextBase != base || base + next->BeginAddress != end ||
+					base + next->EndAddress <= end || base + next->EndAddress > codeEnd) break;
+				end = base + next->EndAddress;
+			}
+			if (pattern.size() > end - (base + fn->BeginAddress)) { Check(label, false); return 0; }
+			const auto last = end - pattern.size();
 			for (auto p = base + fn->BeginAddress; p <= last; ++p)
 			{
 				const auto bytes = reinterpret_cast<const uint8_t*>(p);
@@ -410,6 +431,7 @@ namespace Layout
 	static uint32_t mantisRig{}, mantisArms{}, mantisDolls{}, mantisEvents{};
 	static uint32_t equipmentContext{}, patrolFlags{}, soldierStats{};
 	static uint32_t squad{}, navigation{}, ravenFlags{};
+	static uint32_t liquidStats{}, liquidBar{}, liquidPlayer{}, liquidActive{}, liquidEffects{}, liquidContact{};
 }
 
 struct ProcedureTable
@@ -539,6 +561,7 @@ static const char* ResolveBossCommands(NpcProgramId profile, BossCommands& resul
 		{NpcProgramId::Vamp, 0x43, 0x4B4A968B},
 		{NpcProgramId::ScreamingMantisBeast, 62, 0x42426C3F},
 		{NpcProgramId::ScreamingMantisBeauty, 0x57, 0xF61E75F0},
+		{NpcProgramId::LiquidOcelot, 0x5A, 0x7328D4DB},
 	};
 	StageScript script;
 	if (!script.Read()) return "Stage procedure table unavailable or invalid.";
@@ -551,6 +574,16 @@ static const char* ResolveBossCommands(NpcProgramId profile, BossCommands& resul
 		{
 			result.actions = script.Block(0x3338D0, 0xA3, 0x29458E0C, 8);
 			if (!result.actions) return "Octopus action script missing, changed or ambiguous.";
+		}
+		if (profile == NpcProgramId::LiquidOcelot)
+		{
+			// The duel can invoke its completion callback without a null check.
+			for (unsigned i = 1; i <= script.table.count; ++i)
+			{
+				const auto p = script.Procedure(i);
+				if (p.size() == 2 && p[0] == 0x81 && !p[1]) { result.noop = static_cast<uint16_t>(i); break; }
+			}
+			if (!result.noop) return "Liquid's empty callback is unavailable.";
 		}
 		if (profile == NpcProgramId::CryingWolfBeast)
 		{
@@ -580,6 +613,12 @@ namespace Boss
 	constexpr uint32_t BeautyIdentity = 0xE10FCE;
 	constexpr uint32_t VampProgram = static_cast<uint32_t>(NpcProgramId::Vamp);
 	constexpr uint32_t VampIdentity = 0x0CC1D6;
+	constexpr uint32_t LiquidProgram = static_cast<uint32_t>(NpcProgramId::LiquidOcelot);
+	constexpr uint32_t LiquidIdentity = 0x210E8F;
+	static uintptr_t liquidVtable{}, liquidCallback{};
+	static uintptr_t* liquidOwner{};
+	static float* liquidTimer{};
+
 	constexpr uint32_t WolfProgram = static_cast<uint32_t>(NpcProgramId::CryingWolfBeast);
 	constexpr uint32_t WolfIdentity = 0x0B3E68;
 	constexpr uint32_t MantisProgram = static_cast<uint32_t>(NpcProgramId::ScreamingMantisBeast);
@@ -786,6 +825,7 @@ namespace Boss
 
 	static uint32_t OriginalId(uint32_t program)
 	{
+		if (program == LiquidProgram) return LiquidIdentity;
 		if (program == MantisProgram) return MantisIdentity;
 		if (program == MantisBeautyProgram) return MantisBeautyProgram; // Stage uses the program ID as the actor ID.
 		if (program == WolfProgram) return WolfIdentity;
@@ -796,6 +836,7 @@ namespace Boss
 
 	static uintptr_t ActorVtable(uint32_t program)
 	{
+		if (program == LiquidProgram) return liquidVtable;
 		if (program == MantisProgram) return mantisVtable;
 		if (program == MantisBeautyProgram) return mantisBeautyVtable;
 		if (program == WolfProgram) return wolfVtable;
@@ -1066,7 +1107,7 @@ namespace Boss
 	static bool ClearSpot(uintptr_t motion, float x, float z, float radius, float halfHeight, Point& spot)
 	{
 		const auto p = reinterpret_cast<const float*>(motion + 0x10);
-		if (!(std::abs(x) < 1.e7f && std::abs(z) < 1.e7f && std::abs(p[1]) < 30000.f)) return false;
+		if (!(std::abs(x) < 1.e7f && std::abs(z) < 1.e7f && std::abs(p[1]) < 1.e7f)) return false;
 		TrainerFlight::Contact floor{};
 		if (Trace(motion, {x,p[1]+750.f,z}, {x,p[1]-1250.f,z}, radius, &floor) != SweepResult::Blocked ||
 			!(floor.normalY >= .85f)) return false;
@@ -1083,13 +1124,13 @@ namespace Boss
 		return true;
 	}
 
-	static bool FindVampSpot(uintptr_t motion, float dx, float dz, Point& spot, uintptr_t moving = 0)
+	static bool FindFighterSpot(uintptr_t motion, float dx, float dz, Point& spot, uintptr_t moving = 0, uint32_t program = VampProgram)
 	{
 		const auto p = reinterpret_cast<const float*>(motion + 0x10);
 		const float length = std::hypot(dx, dz);
 		if (!std::isfinite(length) || length < .001f ||
 			!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) ||
-			std::abs(p[0]) > 1.e7f || std::abs(p[1]) > 30000.f || std::abs(p[2]) > 1.e7f) return false;
+			std::abs(p[0]) > 1.e7f || std::abs(p[1]) > (program == LiquidProgram ? 1.e7f : 30000.f) || std::abs(p[2]) > 1.e7f) return false;
 		dx /= length;
 		dz /= length;
 		// A terrain sweep alone accepts the same point for every copy in
@@ -1099,8 +1140,8 @@ namespace Boss
 		for (size_t i = 0; i < RegistrySize && used < occupied.size(); ++i)
 		{
 			const auto& entry = registry[i];
-			if (entry.program != VampProgram || !entry.identity) continue;
-			const auto body = Body(ResolveNode(entry), entry.identity, VampProgram);
+			if (entry.program != program || !entry.identity) continue;
+			const auto body = Body(ResolveNode(entry), entry.identity, program);
 			if (!body || body == moving) continue;
 			const auto pos = reinterpret_cast<const float*>(body + 0x2D0);
 			occupied[used++] = {pos[0],pos[1],pos[2]};
@@ -1111,7 +1152,8 @@ namespace Boss
 				const float ax = x - occupied[j].x, az = z - occupied[j].z;
 				if (std::abs(p[1] - occupied[j].y) < 1800.f && ax*ax + az*az < 1100.f*1100.f) return false;
 			}
-			return ClearSpot(motion, x, z, VampRadius, VampHalfHeight, spot);
+			return program == LiquidProgram ? ClearSpot(motion, x, z, 500.f, 900.f, spot) :
+				ClearSpot(motion, x, z, VampRadius, VampHalfHeight, spot);
 		};
 		// Prefer the requested heading, then try either side and finally behind.
 		constexpr float diagonal = .70710678f;
@@ -1638,6 +1680,725 @@ namespace Boss
 		return privateBarMarker;
 	}
 
+
+	// The duel binds a single HUD, player model callback and timer. A copy
+	// keeps its own model callback and never owns the player's callback.
+	static CreateBar originalLiquidBar{};
+	static uint64_t __fastcall CreateLiquidBar(int life, int psyche, const char* label)
+	{
+		if (privateBarIdentity && *currentIdentity == privateBarIdentity) return privateBarMarker;
+		return originalLiquidBar(life, psyche, label);
+	}
+
+	static Destroy originalLiquidDestroy{}, originalLiquidUpdate{};
+
+	struct ModelCallback { uintptr_t function, context; };
+	static ModelCallback* PlayerBinding(uintptr_t body)
+	{
+		const auto player = *reinterpret_cast<const uintptr_t*>(body + Layout::liquidPlayer);
+		if (!player || !IsReadableRange(player, 16)) return nullptr;
+		const auto model = *reinterpret_cast<const uintptr_t*>(player + 8);
+		if (!model || !IsReadableRange(model + 0xC8, 8)) return nullptr;
+		const auto pair = *reinterpret_cast<ModelCallback* const*>(model + 0xC8);
+		return IsReadableRange(reinterpret_cast<uintptr_t>(pair), sizeof(*pair)) ? pair : nullptr;
+	}
+
+	static uintptr_t ActiveLiquid()
+	{
+		if (Compatibility::Issue(NpcProgramId::LiquidOcelot)) return 0;
+		const auto node = FindActor(LiquidIdentity, LiquidProgram);
+		const auto body = Body(node, LiquidIdentity, LiquidProgram);
+		if (!body || *liquidOwner != body || !IsReadableRange(body, Layout::liquidActive + 4) ||
+			*reinterpret_cast<const uint64_t*>(body + 0x10) != *reinterpret_cast<const uint64_t*>(node + 0x30) ||
+			*reinterpret_cast<const int*>(body + Layout::liquidActive) != 1 ||
+			!HasVitals(body, Layout::liquidStats, 0x31C)) return 0;
+		return body;
+	}
+
+	// Snake's duel controller caches the original contact in seven places.
+	// The stage, HUD and actor registry must keep the original Liquid.
+	using FindComponent = uintptr_t(__fastcall*)(uintptr_t, uint32_t);
+	static FindComponent findComponent{};
+	static void (__fastcall* originalDuelPlayer)(uintptr_t){};
+	static uintptr_t duelVtable{};
+	static std::atomic<bool> targetNearestLiquid{false};
+	static const char* targetingIssue{};
+	static constexpr uint32_t DuelComponent = 0xB7FED9;
+
+	struct DuelLayer { uint32_t id, offset; };
+	static constexpr DuelLayer duelLayers[]{
+		{0x83F016,0x78}, {0xD4C03B,0x78}, {0xA140BA,0x90},
+		{0x5EE935,0x78}, {0x91D4CA,0x78}, {0xDD785A,0x88}
+	};
+
+	// Only substitute a direction for the duel's facing calculations. The seven
+	// native contacts also route combat messages and must never be retargeted.
+	struct DuelAim
+	{
+		alignas(16) float original[4]{}, selected[4]{};
+	};
+	static thread_local const DuelAim* duelAim{};
+	static uintptr_t firstFacingReturn{}, lastFacingReturn{};
+	using DirectionAngles = void (__fastcall*)(float*, float*, const float*);
+	static DirectionAngles originalDirectionAngles{};
+
+	static bool AimDirection(uintptr_t pos, uintptr_t contact, float (&out)[4])
+	{
+		const auto p = reinterpret_cast<const float*>(pos);
+		const auto q = reinterpret_cast<const float*>(*reinterpret_cast<const uintptr_t*>(contact + 8) + 0x10);
+		const float x = q[0]-p[0], y = q[1]-p[1], z = q[2]-p[2];
+		const float length = std::sqrt(x*x + y*y + z*z);
+		if (!std::isfinite(length) || !(x*x + z*z > 0.01f)) return false;
+		out[0] = x / length;
+		out[1] = y / length;
+		out[2] = z / length;
+		return true;
+	}
+
+	static const float* FacingDirection(uintptr_t caller, const float* direction)
+	{
+		if (!duelAim || caller < firstFacingReturn || caller > lastFacingReturn) return direction;
+		// Allow for the game's approximate reciprocal square root.
+		for (int i = 0; i < 3; ++i)
+			if (!(std::fabs(direction[i] - duelAim->original[i]) < 0.001f)) return direction;
+		return duelAim->selected;
+	}
+
+	static void __fastcall DuelDirectionAngles(float* pitch, float* yaw, const float* direction)
+	{
+		originalDirectionAngles(pitch, yaw, FacingDirection(reinterpret_cast<uintptr_t>(_ReturnAddress()), direction));
+	}
+
+	static bool CanAimAtLiquid(uintptr_t player, uintptr_t expected)
+	{
+		const auto duel = findComponent(player, DuelComponent);
+		if (!duel || *reinterpret_cast<const uintptr_t*>(duel) != duelVtable ||
+			*reinterpret_cast<const uintptr_t*>(duel + 0x38) != player ||
+			*reinterpret_cast<const uintptr_t*>(duel + 0x78) != expected) return false;
+		for (unsigned j = 0; j < IM_ARRAYSIZE(duelLayers); ++j)
+		{
+			const auto layer = reinterpret_cast<const uintptr_t*>(duel + 0x98)[j];
+			if (!layer || !IsReadableRange(layer, duelLayers[j].offset + sizeof(uintptr_t)) ||
+				*reinterpret_cast<const uint32_t*>(layer + 0x40) != duelLayers[j].id ||
+				*reinterpret_cast<const uintptr_t*>(layer + 0x38) != player ||
+				*reinterpret_cast<const uintptr_t*>(layer + duelLayers[j].offset) != expected) return false;
+			// Keep the native facing while Snake is reacting to a hit or grappling.
+			if ((j == 2 || j == 3) && *reinterpret_cast<const uint32_t*>(layer + 0x50) != 1) return false;
+		}
+		return true;
+	}
+
+	static uintptr_t LiquidContact(uintptr_t body, uint32_t id, uint64_t handle)
+	{
+		if (!body || !handle || !IsReadableRange(body, Layout::liquidActive + 4) ||
+			*reinterpret_cast<const uintptr_t*>(body) != liquidVtable ||
+			*reinterpret_cast<const uint64_t*>(body + 0x10) != handle ||
+			*reinterpret_cast<const uint32_t*>(body + 0x18) != id ||
+			*reinterpret_cast<const int*>(body + Layout::liquidActive) != 1) return 0;
+		const auto node = handle & 0x000FFFFFFFFFFFFFull;
+		const auto contact = *reinterpret_cast<const uintptr_t*>(body + Layout::liquidContact);
+		if (!IsReadableRange(node, 0x98) || *reinterpret_cast<const uint64_t*>(node + 0x30) != handle ||
+			*reinterpret_cast<const uintptr_t*>(node + 0x90) != body ||
+			(*reinterpret_cast<const uint32_t*>(node + 0x14) & 4) ||
+			!IsReadableRange(contact, 0x40) || *reinterpret_cast<const uint32_t*>(contact) != 0x1000402 ||
+			*reinterpret_cast<const uint32_t*>(contact + 4) != id ||
+			*reinterpret_cast<const uintptr_t*>(contact + 8) != body + 0x2C0 ||
+			*reinterpret_cast<const uint64_t*>(contact + 0x18) != handle ||
+			*reinterpret_cast<const uintptr_t*>(contact + 0x38) != body) return 0;
+		return contact;
+	}
+
+	static bool SelectNearestLiquid(uintptr_t player, DuelAim& aim)
+	{
+		char stage[9]{};
+		if (!CurrentStage(stage) || std::strcmp(stage, "s05a50l")) return false;
+		const auto owner = ActiveLiquid();
+		if (!owner) return false;
+		const auto original = LiquidContact(owner, LiquidIdentity, *reinterpret_cast<const uint64_t*>(owner + 0x10));
+		if (!original || !CanAimAtLiquid(player, original)) return false;
+		uintptr_t selected{};
+		const auto control = *reinterpret_cast<const uintptr_t*>(player + 0x30);
+		const auto pos = *reinterpret_cast<const uintptr_t*>(owner + Layout::liquidPlayer + 8);
+		if (!control || pos != control + 0x70 || !IsReadableRange(pos, 12)) return false;
+		const auto distanceSq = [pos](uintptr_t body) {
+			const auto p = reinterpret_cast<const float*>(pos);
+			const auto q = reinterpret_cast<const float*>(body + 0x2D0);
+			const float x = p[0]-q[0], y = p[1]-q[1], z = p[2]-q[2];
+			return x*x + y*y + z*z;
+		};
+		float best = distanceSq(owner);
+		if (!std::isfinite(best)) return false;
+		for (size_t i = 0; i < tracked; ++i)
+		{
+			const auto& copy = spawned[i];
+			if (copy.program != NpcProgramId::LiquidOcelot || copy.retire || copy.liquidLife <= 0 ||
+				copy.body == owner || copy.identity == LiquidIdentity) continue;
+			const auto contact = LiquidContact(copy.body, copy.identity, copy.handle);
+			if (!contact || *reinterpret_cast<const uintptr_t*>(copy.body + Layout::liquidPlayer + 8) != pos) continue;
+			const auto d = distanceSq(copy.body);
+			if (d < best && HasVitals(copy.body, Layout::liquidStats, 0x31C))
+			{
+				best = d;
+				selected = contact;
+			}
+		}
+		return selected && AimDirection(pos, original, aim.original) && AimDirection(pos, selected, aim.selected);
+	}
+
+	static void __fastcall UpdateDuelPlayer(uintptr_t player)
+	{
+		const auto previous = duelAim;
+		DuelAim aim{};
+		duelAim = nullptr;
+		if (targetNearestLiquid.load(std::memory_order_relaxed) && actorThread && tracked &&
+			SelectNearestLiquid(player, aim))
+			duelAim = &aim;
+		__try { originalDuelPlayer(player); }
+		__finally { duelAim = previous; }
+	}
+
+	static bool ResolveDuelController()
+	{
+		const auto lookup = Signature("Liquid.findComponent", "45 85 C0 74 08 41 8B D0 E8 ?? ?? ?? ?? 4C 8B C0 48 8B D7 48 8B CB 48 8B 5C 24 30 48 83 C4 20 5F E9");
+		const auto contact = Signature("Liquid.contact", "4C 89 7D 38 49 89 AF ?? ?? 00 00 48 8B 6C 24 58 48 83 C4 30 41 5F 41 5E 5F C3");
+		const auto controller = Signature("Liquid.duelController", "48 8D 0D ?? ?? ?? ?? 48 89 0B 48 8D 0D ?? ?? ?? ?? 89 53 70 8D 57 01 4C 89 43 78 44 8D 47 20 48 89 7B 60 48 89 7B 68");
+		if (!lookup || !controller || !Field(contact, 7, Layout::liquidContact, 0xA00, 0xC80)) return false;
+		const auto component = ReassembleRelativeTarget(lookup + 8, 1, 5);
+		if (!Code(component)) return false;
+		duelVtable = ReassembleRelativeTarget(controller, 3, 7);
+		if (!Data(duelVtable)) return false;
+		findComponent = reinterpret_cast<FindComponent>(component);
+		return true;
+	}
+
+	static bool InstallLiquidTargeting(HookGroup& hooks)
+	{
+		const auto tickSite = Signature("Liquid.playerUpdate", "E8 ?? ?? ?? ?? 48 8B CB 84 C0 75 0A 48 83 C4 20 5B E9 ?? ?? ?? ?? 48 83 C4 20 5B E9 ?? ?? ?? ?? 48 83 C4 20 5B C3");
+		const auto angles = Signature("Liquid.aimAngles", "48 81 EC 88 00 00 00 F3 41 0F 6F 08 0F 29 74 24 70 0F 57 F6 66 0F 70 C1 55 0F 29 7C 24 60");
+		const auto stance = Signature("Liquid.faceOpponent", "E8 ?? ?? ?? ?? 48 8B 8B 88 00 00 00 E8 ?? ?? ?? ?? 0F B7 87 68 0F 00 00 98 05 FF 7F 00 00");
+		if (!stance) return false;
+		const auto face = ReassembleRelativeTarget(stance + 12, 1, 5);
+		const auto first = Compatibility::LocalSignature("Liquid.faceYaw", face,
+			{0xE8,-1,-1,-1,-1,0xF3,0x0F,0x10,0x44,0x24,0x50,0xF3,0x0F,0x59,0x05,-1,-1,-1,-1,0x0F,0x28,0x74,0x24,0x30,0xF3,0x0F,0x2C,0xC0,0x66,0x89,0x83,0x6A,0x0F,0,0});
+		const auto last = Signature("Liquid.comboFacing", "E8 ?? ?? ?? ?? F3 0F 10 45 6F 45 8B CE F3 0F 59 05 ?? ?? ?? ?? 45 33 C0 33 D2 F3 0F 2C C0 66 89 83 6A 0F 00 00");
+		if (!tickSite || !Code(angles) || !first || last <= first || last - first > 0x20000 ||
+			ReassembleRelativeTarget(first, 1, 5) != angles || ReassembleRelativeTarget(last, 1, 5) != angles) return false;
+		firstFacingReturn = first + 5;
+		lastFacingReturn = last + 5;
+		const auto tick = ReassembleRelativeTarget(tickSite + 17, 1, 5);
+		if (!Code(tick) || !hooks.Add(reinterpret_cast<void*>(angles), &DuelDirectionAngles,
+			reinterpret_cast<void**>(&originalDirectionAngles))) return false;
+		return hooks.Add(reinterpret_cast<void*>(tick), &UpdateDuelPlayer, reinterpret_cast<void**>(&originalDuelPlayer));
+	}
+
+	// One manual request can cover three consecutive waits. The native
+	// ending handler consumes each motion result, queues the next animation
+	// and advances its own step. Never write the step or call the script.
+	struct EndingRequest
+	{
+		uintptr_t owner, handle;
+		uint32_t next, ticks;
+	};
+	static EndingRequest endingRequest{};
+
+	static void __fastcall DestroyLiquid(uintptr_t node)
+	{
+		const auto owner = *liquidOwner;
+		const bool other = owner && owner != *reinterpret_cast<const uintptr_t*>(node + 0x90);
+		if (endingRequest.owner && endingRequest.owner == *reinterpret_cast<const uintptr_t*>(node + 0x90))
+			endingRequest = {};
+		originalLiquidDestroy(node);
+		// The native destructor clears this slot even when deleting another node.
+		if (other && !*liquidOwner && Body(FindActor(LiquidIdentity, LiquidProgram), LiquidIdentity, LiquidProgram) == owner)
+			*liquidOwner = owner;
+	}
+
+	// Ordinary punches, scripted strikes and psyche damage take different
+	// paths. Count the net loss on either side of the update, then restore
+	// the native baseline so the copy cannot trip the duel's phase gates.
+	static void CountLiquidDamage(SpawnRecord& r)
+	{
+		const auto stats = *reinterpret_cast<const uintptr_t*>(r.body + Layout::liquidStats);
+		if (!stats || r.retire) return;
+		auto& life = *reinterpret_cast<int*>(stats + 0x314);
+		if (life >= r.liquidBaseline) return;
+		const auto damage = r.liquidBaseline - (std::max)(0, life);
+		r.liquidLife -= damage;
+		life = r.liquidBaseline;
+		if (r.liquidLife <= 0) r.retire = retirementPending = true;
+		TrainerLog::Write("Liquid copy %06X hit=%d remaining=%d", r.identity, damage, r.liquidLife);
+	}
+
+	struct LiquidStance
+	{
+		uintptr_t enter{}, finish{}, idle{};
+	};
+	static LiquidStance liquidStance{};
+
+	static bool InstallLiquidRecovery()
+	{
+		const auto enter = Signature("Liquid.stance", "40 53 48 83 EC 20 48 8B 02 4C 8D 0D ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ?? 48 8B D9 BA 03 00 00 00 C7 40 48 FF FF FF FF 0F 2F 81 ?? ?? 00 00 76 ?? 44 8D 42 07 E8");
+		const auto finish = Signature("Liquid.grabEnd", "48 83 EC 28 F6 81 E0 01 00 00 02 75 ?? 83 79 68 FF 74 ?? F6 41 70 01 74 ?? 48 8B 02 83 4A 20 01 BA 02 00 00 00 C7 40 48 03 00 00 00 E8 ?? ?? ?? ?? 48 8B 88 88 00 00 00 C7 41 48 0B 00 00 00");
+		if (!enter || !finish || !Code(ReassembleRelativeTarget(enter + 52, 1, 5)) ||
+			!Data(ReassembleRelativeTarget(enter + 9, 3, 7))) return false;
+		liquidStance = {enter, finish};
+		return true;
+	}
+
+	static bool InstallLiquidIdleRecovery()
+	{
+		const auto idle = Signature("Liquid.idleStance", "40 53 48 83 EC 20 48 8B 02 48 8B D9 C7 40 48 FF FF FF FF C7 81 DC 46 00 00 00 00 00 00 8B 89 E4 46 00 00 85 C9 74 ?? 83 E9 01 74 ?? 83 F9 01 75 ?? BA 03 00 00 00 44 8B C2 EB ?? 8B 8B E8 46 00 00");
+		if (!idle || !Code(idle + 0x78) || *reinterpret_cast<const uint8_t*>(idle + 0x78) != 0xE8 ||
+			ReassembleRelativeTarget(idle + 0x78, 1, 5) != ReassembleRelativeTarget(liquidStance.enter + 52, 1, 5))
+			return false;
+		liquidStance.idle = idle;
+		return true;
+	}
+
+	static uintptr_t liquidHitWait{}, liquidHitDone{};
+
+	static bool InstallLiquidHitRecovery()
+	{
+		const auto wait = Signature("Liquid.hitWait", "48 89 5C 24 08 57 48 83 EC 20 48 8B DA 48 8B F9 E8 ?? ?? ?? ?? 84 C0 74 ?? BA 02 00 00 00 48 8B CF E8 ?? ?? ?? ?? 83 E8 24 74 ?? 83 E8 02 74 ?? 83 F8 01 74 ??");
+		const auto done = Signature("Liquid.hitDone", "48 89 5C 24 08 57 48 83 EC 20 48 81 7A 10 B8 0B 00 00 48 8B FA 48 8B D9 7C ?? 83 3D ?? ?? ?? ?? 00 74 ?? 83 B9 ?? ?? 00 00 02 C7 05");
+		if (!wait || !done ||
+			!Compatibility::LocalSignature("Liquid.combatResult", wait,
+				{0x48,0x8B,0x03,0xC7,0x40,0x48,0,0,0,0,0x83,0x4B,0x20,1}) ||
+			!Compatibility::LocalSignature("Liquid.hitResult", done,
+				{0x48,0x8B,0x07,0x83,0x4F,0x20,1,0xC7,0x40,0x48,0,0,0,0})) return false;
+		liquidHitWait = wait;
+		liquidHitDone = done;
+		return true;
+	}
+
+	// A copy enters round one even if the real duel is already in a later
+	// round. Its synchronous 330091 would reset Snake's phase and HUD.
+	using DuelMessage = uintptr_t(__fastcall*)(uintptr_t, uint32_t, uintptr_t);
+	static DuelMessage originalDuelMessage{};
+	static thread_local uint32_t updatingCopy{};
+	static uintptr_t __fastcall HandleDuelMessage(uintptr_t duel, uint32_t message, uintptr_t payload)
+	{
+		if (updatingCopy && message >= 0x330091 && message <= 0x330098)
+		{
+			TrainerLog::Write("Liquid copy %06X suppressed duel message %06X", updatingCopy, message);
+			return 0;
+		}
+		return originalDuelMessage(duel, message, payload);
+	}
+
+	static uintptr_t LiquidPhaseLayer(uintptr_t owner)
+	{
+		if (!owner || *reinterpret_cast<const uint32_t*>(owner + 0x34) != 5) return 0;
+		const auto layers = *reinterpret_cast<const uintptr_t*>(owner + 0x38);
+		if (!IsReadableRange(layers, 5 * 0x130)) return 0;
+		const auto phase = layers + 0x130;
+		return *reinterpret_cast<const uint32_t*>(phase + 0x128) == 0 &&
+			*reinterpret_cast<const uintptr_t*>(phase + 0x88) == phase + 0xD8 ? phase : 0;
+	}
+
+	static bool LiquidFreeCombat(uintptr_t owner)
+	{
+		const auto layer = LiquidPhaseLayer(owner);
+		if (!layer) return false;
+		const auto action = *reinterpret_cast<const uint32_t*>(layer + 0xA4);
+		return action >= 1 && action <= 3 &&
+			*reinterpret_cast<const uint32_t*>(owner + 0x46D8) == action - 1 &&
+			*reinterpret_cast<const uint32_t*>(layer + 0xCC) == action &&
+			!(*reinterpret_cast<const uint32_t*>(layer + 0x12C) & 3);
+	}
+
+	static bool InstallLiquidPhases(HookGroup& hooks)
+	{
+		const auto handler = Signature("Liquid.phaseMessage", "48 89 74 24 18 57 48 83 EC 30 8D 82 97 FF CC FF 48 8B F1 48 8B 49 38 8B FA 3D C8 00 00 00");
+		const auto intro = Signature("Liquid.slowPhase", "48 89 5C 24 08 57 48 83 EC 20 48 8B FA C7 81 D8 46 00 00 03 00 00 00 48 8B D9 BA 94 00 33 00 48 8B 89 18 47 00 00 45 33 C0 E8");
+		if (!handler || !intro || Layout::liquidPlayer != 0x4728) return false;
+		return hooks.Add(reinterpret_cast<void*>(handler), &HandleDuelMessage, reinterpret_cast<void**>(&originalDuelMessage));
+	}
+
+	using QueueAction = void(__fastcall*)(uintptr_t, int, unsigned, uintptr_t);
+	static QueueAction queueLiquidAction{};
+	static uintptr_t endingWait{}, endingMotions{}, slowCombat{}, slowStances{};
+
+	static bool InstallLiquidEnding()
+	{
+		const auto ending = Signature("Liquid.endingMotion", "BA 03 00 00 00 4C 8D 0D ?? ?? ?? ?? 48 8B CB 44 8D 42 05 E8 ?? ?? ?? ?? BA 04 00 00 00 48 8B CB 39 57 18");
+		const auto stance = Signature("Liquid.slowStance", "44 8D 47 34 89 78 48 4C 8D 0D ?? ?? ?? ?? BA 02 00 00 00 48 8B CB E8 ?? ?? ?? ?? 48 8B 5C 24 30 48 83 C4 20 5F C3");
+		const auto queue = Signature("Liquid.queueAction", "48 89 5C 24 08 57 48 83 EC 20 44 8B 51 34 33 C0 48 8B 59 38 41 8B F8 45 85 D2 7E ?? 0F 1F 40 00 39 93 28 01 00 00");
+		if (!ending || !stance || !queue || ReassembleRelativeTarget(ending + 19, 1, 5) != queue ||
+			ReassembleRelativeTarget(stance + 22, 1, 5) != queue) return false;
+		endingWait = Compatibility::FunctionRoot(ending);
+		slowCombat = Compatibility::FunctionRoot(stance);
+		endingMotions = ReassembleRelativeTarget(ending + 5, 3, 7);
+		slowStances = ReassembleRelativeTarget(stance + 7, 3, 7);
+		if (!endingWait || !slowCombat || !Data(endingMotions) || !Data(slowStances) ||
+			!Compatibility::LocalSignature("Liquid.endingWait", ending,
+				{0xBA,3,0,0,0,0xE8,-1,-1,-1,-1,0x83,0xB8,0x20,1,0,0,0,0x0F,0x85,-1,-1,-1,-1,
+				0x48,0x8B,0x8B,0x18,0x47,0,0,0x45,0x33,0xC0,0xBA,0xBA,0,0x33,0})) return false;
+		queueLiquidAction = reinterpret_cast<QueueAction>(queue);
+		return true;
+	}
+
+	static uintptr_t snakeDown{};
+
+	static bool InstallSnakeRecovery()
+	{
+		// Verify both the normal input path and the transition that consumes it.
+		const auto signal = Signature("Liquid.snakeDown", "8B 93 A8 00 00 00 85 D2 0F 84 ?? ?? ?? ?? 83 BB A4 00 00 00 00 75 ?? 48 8B 83 B8 00 00 00 0F B6 88 ?? ?? 00 00 89 8B A4 00 00 00 83 FA 02 0F 8C ?? ?? ?? ?? C7 83 A4 00 00 00 01 00 00 00");
+		const auto wait = Compatibility::FunctionRoot(signal);
+		const auto transition = Compatibility::LocalSignature("Liquid.snakeGetUp", signal,
+			{0x83,0xBB,0xA4,0,0,0,0,0x74,-1,0x48,0x8D,0x05,-1,-1,-1,-1,0x33,0xFF});
+		if (!wait || !transition || !Code(ReassembleRelativeTarget(transition + 9, 3, 7))) return false;
+		snakeDown = wait;
+		return true;
+	}
+
+	static uintptr_t SnakeController(uintptr_t owner, uintptr_t motion)
+	{
+		if (!motion || !findComponent || Layout::liquidPlayer < 0x10) return 0;
+		const auto ptr = [](uintptr_t a) { return *reinterpret_cast<const uintptr_t*>(a); };
+		const auto word = [](uintptr_t a) { return *reinterpret_cast<const uint32_t*>(a); };
+		const auto binding = owner + Layout::liquidPlayer;
+		if (ptr(binding + 8) != motion + 0x10) return 0;
+		const auto handle = ptr(binding - 0x10);
+		const auto node = handle & 0x000FFFFFFFFFFFFFull;
+		if (!IsReadableRange(node, 0x98) || ptr(node + 0x30) != handle || (word(node + 0x14) & 4)) return 0;
+		const auto player = ptr(node + 0x90);
+		if (!IsReadableRange(player, 0x110) || ptr(player + 8) != node || ptr(player + 0x30) + 0x60 != motion) return 0;
+		const auto duel = findComponent(player, DuelComponent);
+		if (!IsReadableRange(duel, 0x118) || ptr(duel) != duelVtable || ptr(duel + 0x38) != player) return 0;
+		return duel;
+	}
+
+	static void CompleteEndingMotion(uintptr_t owner)
+	{
+		auto& request = endingRequest;
+		const auto word = [](uintptr_t a) { return *reinterpret_cast<const uint32_t*>(a); };
+		const auto ptr = [](uintptr_t a) { return *reinterpret_cast<const uintptr_t*>(a); };
+		const auto phase = LiquidPhaseLayer(owner);
+		if (!phase || owner != request.owner || ptr(owner + 0x10) != request.handle ||
+			word(owner + 0x18) != LiquidIdentity || word(owner + Layout::liquidActive) != 1 ||
+			word(owner + 0x46D8) != 3 || word(owner + 0x46EC) || tracked || !request.ticks ||
+			word(phase + 0xA4) != 9 || word(phase + 0xCC) != 9 || (word(phase + 0x12C) & 3) ||
+			ptr(phase + 0x80) != endingWait || word(phase + 0xA0) > 6)
+		{
+			request = {};
+			return;
+		}
+		--request.ticks;
+		const auto anim = phase + 3 * 0x130;
+		const auto step = word(phase + 0xA0);
+		if (step < request.next || word(anim + 0x128) != 3 || word(anim + 0xA4) != 8 ||
+			word(anim + 0xCC) != 8 || (word(anim + 0x12C) & 3) || word(anim + 0x98) < 1500 ||
+			word(anim + 0x120) != UINT32_MAX || word(owner + 0x68) != 8 || !(word(owner + 0x70) & 1))
+			return;
+		*reinterpret_cast<uint32_t*>(anim + 0x120) = 0;
+		TrainerLog::Write("Duel recovery: acknowledged completed motion 8 at step %u", step);
+		request.next = step + 1;
+		if (step == 6) request = {};
+	}
+
+	// The normal final exchange queues stance 34, which starts motion 8.
+	// A grab in the wrong round can reach ending step 4 with neither layer
+	// active. Reissue only the missing motion, never the phase intro (heals
+	// both fighters) or the stage's completion procedure.
+	static bool RecoverSlowDuel(uintptr_t owner, uintptr_t motion)
+	{
+		if (!queueLiquidAction || !originalDuelMessage || tracked) return false;
+		const auto word = [](uintptr_t a) { return *reinterpret_cast<const uint32_t*>(a); };
+		const auto ptr = [](uintptr_t a) { return *reinterpret_cast<const uintptr_t*>(a); };
+		const auto phase = LiquidPhaseLayer(owner);
+		if (!phase || word(owner + 0x46D8) != 3 || word(owner + 0x46EC) ||
+			!(word(owner + 0x70) & 1) || (word(owner + 0x1E0) & 2)) return false;
+		const auto combat = phase + 0x130, stance = combat + 0x130, anim = stance + 0x130;
+		const auto stable = [&](uintptr_t layer, unsigned index, unsigned action) {
+			return word(layer + 0x128) == index && word(layer + 0xA4) == action &&
+				word(layer + 0xCC) == action && !(word(layer + 0x12C) & 3) &&
+				ptr(layer + 0x88) == layer + 0xD8;
+		};
+		const auto duel = SnakeController(owner, motion);
+		if (!duel || ptr(duel + 0x78) != ptr(owner + Layout::liquidContact) ||
+			word(duel + 0x10C) > 3 || word(owner + 0x4700) != 2) return false;
+		const bool ending = stable(phase, 0, 9) && ptr(phase + 0x80) == endingWait &&
+			word(phase + 0xA0) >= 4 && word(phase + 0xA0) <= 6 && word(phase + 0x98) >= 9000 && word(owner + 0x68) == 8 &&
+			stable(combat, 1, 1) && stable(stance, 2, UINT32_MAX) &&
+			((stable(anim, 3, UINT32_MAX) && word(phase + 0xA0) == 4) ||
+			 (stable(anim, 3, 8) && word(anim + 0x98) >= 9000)) &&
+			word(anim + 0x120) == UINT32_MAX && *reinterpret_cast<const uint8_t*>(duel + 0x90) == 1;
+		// The exhausted combat loop does not handle a normal round's 2A
+		// reaction. Resume its own 2E stance without marking the fight won.
+		const bool hit = stable(phase, 0, 4) && stable(combat, 1, 7) &&
+			ptr(combat + 0x80) == slowCombat && word(combat + 0x120) == UINT32_MAX &&
+			liquidHitDone && stable(stance, 2, 0x2A) && ptr(stance + 0x80) == liquidHitDone &&
+			(word(stance + 0xA8) & 1) && word(stance + 0x120) == 0 &&
+			stable(anim, 3, 0x73) && word(anim + 0x120) == 0 && (word(anim + 0xA8) & 1) &&
+			word(owner + 0x68) == 0x75 && !*reinterpret_cast<const uint8_t*>(duel + 0x90);
+		if (!ending && !hit) return false;
+		const auto previous = word(duel + 0x10C);
+		if (previous != 3) originalDuelMessage(duel, 0x330094, 0);
+		if (word(duel + 0x10C) != 3) return false;
+		if (ending)
+		{
+			if (endingRequest.owner == owner && endingRequest.handle == ptr(owner + 0x10) && endingRequest.ticks)
+				return false;
+			if (word(anim + 0xA4) == UINT32_MAX) queueLiquidAction(owner, 3, 8, endingMotions);
+			endingRequest = {owner, ptr(owner + 0x10), word(phase + 0xA0), 900};
+		}
+		else queueLiquidAction(owner, 2, 0x2E, slowStances);
+		TrainerLog::Write("Duel recovery: Snake phase %u -> 3, requested %s", previous,
+			ending ? "ending motion 8" : "exhausted stance 2E");
+		return true;
+	}
+
+	// Called only from a manual recovery request on the player update thread.
+	// Let the duel controller exit the downed animation, start the get-up
+	// animation and notify the opponent just as it would after normal input.
+	static bool RequestSnakeGetUp(uintptr_t owner, uintptr_t motion)
+	{
+		if (!snakeDown) return false;
+		const auto duel = SnakeController(owner, motion);
+		if (!duel) return false;
+		const auto ptr = [](uintptr_t a) { return *reinterpret_cast<const uintptr_t*>(a); };
+		const auto word = [](uintptr_t a) { return *reinterpret_cast<const uint32_t*>(a); };
+		const auto player = ptr(duel + 0x38);
+		if (word(player + 0x10C) != 0x246) return false;
+		const auto reaction = ptr(duel + 0xA8);
+		if (!IsReadableRange(reaction, 0xC0) || word(reaction + 0x40) != duelLayers[2].id ||
+			ptr(reaction + 0x38) != player || ptr(reaction + 0xB8) != duel || word(reaction + 0x50) != 0 ||
+			ptr(reaction + 0x68) != snakeDown || ptr(reaction + 0x78) || word(reaction + 0xA8) ||
+			word(reaction + 0xA4)) return false;
+		*reinterpret_cast<uint32_t*>(reaction + 0xA4) = 1;
+		return true;
+	}
+
+	static bool RecoverLiquidFighter(uintptr_t body)
+	{
+		const auto word = [](uintptr_t a) { return *reinterpret_cast<const uint32_t*>(a); };
+		const auto ptr = [](uintptr_t a) { return *reinterpret_cast<const uintptr_t*>(a); };
+		if (!IsReadableRange(body, Layout::liquidActive + 4) || ptr(body) != liquidVtable ||
+			word(body + Layout::liquidActive) != 1 || word(body + 0x34) != 5 ||
+			!(word(body + 0x70) & 1) || (word(body + 0x1E0) & 2) || word(body + 0x46EC) ||
+			!HasVitals(body, Layout::liquidStats, 0x31C)) return false;
+		const auto layers = ptr(body + 0x38);
+		constexpr size_t stride = 0x130;
+		if (!IsReadableRange(layers, 5 * stride)) return false;
+		const auto stance = layers + 3 * stride;
+		const auto motion = stance + stride;
+		const auto matches = [&](uintptr_t layer, unsigned index, unsigned action, unsigned step) {
+			return word(layer + 0x128) == index && word(layer + 0xA4) == action &&
+				word(layer + 0xCC) == action && !(word(layer + 0x12C) & 3) &&
+				ptr(layer + 0x88) == layer + 0xD8 && word(layer + 0x120) == step;
+		};
+		const auto combat = stance - stride;
+		const auto id = word(body + 0x18), action = word(stance + 0xA4), step = word(stance + 0x120);
+		const auto motionAction = word(motion + 0xA4);
+		if (!(word(motion + 0xA8) & 1) || motionAction == UINT32_MAX) return false;
+		TrainerLog::Write("Liquid %06X recovery check: combat=%X/%X stance=%X/%X motion=%X/%X anim=%X",
+			id, word(combat + 0xA4), word(combat + 0x120), action, step, motionAction,
+			word(motion + 0x120), word(body + 0x68));
+
+		// Combat action 6 accepts completed reactions 24/26/27 (hex), but
+		// misses 2A. Forward the same completion result once, leaving the
+		// phase controller to select the next action and run the exit handlers.
+		if (liquidHitWait && word(body + 0x4700) == 2 &&
+			matches(combat, 1, 6, UINT32_MAX) && !(word(combat + 0xA8) & 1) &&
+			ptr(combat + 0x80) == liquidHitWait && ptr(stance + 0x80) == liquidHitDone &&
+			matches(stance, 2, 0x2A, 0) && (word(stance + 0xA8) & 1) &&
+			matches(motion, 3, motionAction, 0))
+		{
+			*reinterpret_cast<uint32_t*>(combat + 0x120) = 0;
+			*reinterpret_cast<uint32_t*>(combat + 0xA8) |= 1;
+			TrainerLog::Write("Liquid %06X forwarded hit reaction 2A completion, motion=%X", id, motionAction);
+			return true;
+		}
+
+		// Completed grab. Idle can alternate steps 5 and 6 with distance.
+		if (!liquidStance.enter || word(body + 0x4700) ||
+			(word(body + 0x68) != 0x4E && word(body + 0x68) != 0x4F) ||
+			!*reinterpret_cast<const uint8_t*>(body + 0x47BE) ||
+			!matches(motion, 3, 0x46, 3) || ptr(motion + 0x80) != liquidStance.finish) return false;
+		uintptr_t enter{};
+		if (matches(stance, 2, 5, 2)) enter = liquidStance.enter;
+		else if (matches(stance, 2, 1, 5) || matches(stance, 2, 1, 6)) enter = liquidStance.idle;
+		if (!enter || ptr(stance + 0x68) != enter)
+		{
+			TrainerLog::Write("Liquid %06X recovery skipped: unverified stance %X/%X", id, action, step);
+			return false;
+		}
+		using StartStance = void(__fastcall*)(uintptr_t, uintptr_t);
+		reinterpret_cast<StartStance>(enter)(body, stance + 0x88);
+		TrainerLog::Write("Liquid %06X requested combat stance %X/%X after grab", id, action, step);
+		return true;
+	}
+
+	static void __fastcall UpdateLiquid(uintptr_t node)
+	{
+		const auto body = *reinterpret_cast<const uintptr_t*>(node + 0x90);
+		if (body && body != *liquidOwner && actorThread)
+		{
+			const auto handle = *reinterpret_cast<const uint64_t*>(node + 0x30);
+			for (size_t i = 0; i < tracked; ++i)
+			{
+				auto& r = spawned[i];
+				if (r.program != NpcProgramId::LiquidOcelot || r.body != body || r.handle != handle ||
+					r.identity != *reinterpret_cast<const uint32_t*>(body + 0x18) ||
+					*reinterpret_cast<const uint64_t*>(body + 0x10) != handle) continue;
+				CountLiquidDamage(r);
+				// Only the original advances the shared timer.
+				const float timer = *liquidTimer;
+				const auto previous = updatingCopy;
+				updatingCopy = r.identity;
+				__try { originalLiquidUpdate(node); }
+				__finally { updatingCopy = previous; *liquidTimer = timer; }
+				if (*reinterpret_cast<const uint64_t*>(node + 0x30) == handle &&
+					*reinterpret_cast<const uintptr_t*>(node + 0x90) == body)
+					CountLiquidDamage(r);
+				return;
+			}
+		}
+		originalLiquidUpdate(node);
+	}
+
+	static bool InstallLiquid(HookGroup& hooks)
+	{
+		const auto ctor = Signature("Liquid.constructor", "48 8D 05 ?? ?? ?? ?? 48 89 03 48 8D 8B A0 48 00 00 C7 83 DC 42 00 00 00 00 00 00 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? 48 89 1D ?? ?? ?? ?? 48 8B CB 48 8B 03 48 89 B3 58 46 00 00");
+		const auto node = Signature("Liquid.node", "4C 8D 0D ?? ?? ?? ?? 48 89 74 24 38 4C 8D 05 ?? ?? ?? ?? 48 8B D3 4C 89 74 24 40 48 8B C8 E8 ?? ?? ?? ?? 48 8B E8 48 85 C0 0F 84 ?? ?? ?? ?? 48 8B 77 30 45 33 C0 44 8B 35 ?? ?? ?? ?? BA A0 4A 00 00");
+		const auto cleanup = Signature("Liquid.destructor", "48 8D 05 ?? ?? ?? ?? 48 8B D9 48 89 01 8B FA 48 81 C1 A0 48 00 00 48 C7 05 ?? ?? ?? ?? 00 00 00 00 E8 ?? ?? ?? ?? 48 8B CB");
+		const auto bar = Signature("Liquid.bar", "48 89 5C 24 10 48 89 6C 24 18 57 41 56 41 57 48 83 EC 20 8B EA 44 8B F1 48 BF 00 00 00 80 00 00 00 0B B9 D0 01 00 00 48 8B D7 4D 8B F8 E8");
+		const auto hud = Signature("Liquid.hud", "48 8B 87 ?? ?? 00 00 4C 8D 05 ?? ?? ?? ?? 8B 90 20 03 00 00 8B 88 18 03 00 00 E8 ?? ?? ?? ?? 48 89 87 ?? ?? 00 00 48 85 C0 74 ?? 4C 8D 05");
+		const auto bind = Signature("Liquid.player", "48 8B 8F ?? ?? 00 00 48 8D 15 ?? ?? ?? ?? 4C 8B C7 48 8B 49 08 E8 ?? ?? ?? ?? 48 8B CF E8 ?? ?? ?? ?? 48 8D 8F DC 42 00 00");
+		const auto setter = Signature("Liquid.binding", "48 8B 81 C8 00 00 00 48 89 10 48 8B 81 C8 00 00 00 4C 89 40 08 C3");
+		const auto fx = Signature("Liquid.effects", "48 89 87 ?? ?? 00 00 48 8B CF 48 8B 07 FF 90 28 01 00 00 BA B1 1B FE 00 48 8B 08 E8 ?? ?? ?? ?? 48 89 87 ?? ?? 00 00");
+		const auto hit = Signature("Liquid.damage", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 48 8B 99 ?? ?? 00 00 48 8B E9 0F BF 93 C0 00 00 00 8B 8B 74 01 00 00 E8");
+		if (!Together(ctor, node) || !cleanup || !Together(hud, bind) || !setter || !fx || !hit ||
+			!bar || ReassembleRelativeTarget(hud + 26, 1, 5) != bar || ReassembleRelativeTarget(bind + 21, 1, 5) != setter) return false;
+		const auto destroy = ReassembleRelativeTarget(node, 3, 7);
+		const auto update = ReassembleRelativeTarget(node + 12, 3, 7);
+		const auto updateEnd = Compatibility::LocalSignature("Liquid.update", update,
+			{0x83,0xBB,-1,-1,0,0,1,0x75,-1,0x48,0x8B,0xCB,0xE8,-1,-1,-1,-1,0x48,0x8B,0xCB,0xE8,-1,-1,-1,-1,
+			 0x48,0x8B,0xCB,0xE8,-1,-1,-1,-1,0x48,0x83,0xC4,0x30,0x5B,0xE9,-1,-1,-1,-1});
+		if (!updateEnd) return false;
+		const auto tick = ReassembleRelativeTarget(updateEnd + 38, 1, 5);
+		const auto clock = Signature("Liquid.timer", "F3 0F 10 05 ?? ?? ?? ?? F3 0F 5C 05 ?? ?? ?? ?? F3 0F 11 05 ?? ?? ?? ?? C3");
+		if (!clock || clock != tick || !Together(update, updateEnd) || !Code(destroy)) return false;
+		liquidTimer = reinterpret_cast<float*>(ReassembleRelativeTarget(clock, 4, 8));
+		liquidVtable = ReassembleRelativeTarget(ctor, 3, 7);
+		liquidOwner = reinterpret_cast<uintptr_t*>(ReassembleRelativeTarget(ctor + 40, 3, 7));
+		liquidCallback = ReassembleRelativeTarget(bind + 7, 3, 7);
+		uint32_t stats{}, second{};
+		if (!Data(liquidVtable) || !Data(reinterpret_cast<uintptr_t>(liquidOwner)) || !Code(liquidCallback) ||
+			!Data(reinterpret_cast<uintptr_t>(liquidTimer), 4) ||
+			ReassembleRelativeTarget(clock + 16, 4, 8) != reinterpret_cast<uintptr_t>(liquidTimer) ||
+			ReassembleRelativeTarget(cleanup, 3, 7) != liquidVtable ||
+			ReassembleRelativeTarget(cleanup + 22, 3, 11) != reinterpret_cast<uintptr_t>(liquidOwner) ||
+			!Field(hud, 3, Layout::liquidStats, 0x4700, 0x4900) || !Field(hit, 23, stats, 0x4700, 0x4900) ||
+			stats != Layout::liquidStats || !Field(hud, 34, Layout::liquidBar, 0x4600, 0x4700) ||
+			!Field(bind, 3, Layout::liquidPlayer, 0x4700, 0x4800) ||
+			!Field(updateEnd, 2, Layout::liquidActive, 0x4900, 0x49F0, 4) ||
+			!Field(fx, 3, Layout::liquidEffects, 0x4608, 0x4700) ||
+			!Field(fx, 35, second, 0x4610, 0x4708) || second != Layout::liquidEffects + 8) return false;
+		return hooks.Add(reinterpret_cast<void*>(bar), &CreateLiquidBar, reinterpret_cast<void**>(&originalLiquidBar)) &&
+			hooks.Add(reinterpret_cast<void*>(destroy), &DestroyLiquid, reinterpret_cast<void**>(&originalLiquidDestroy)) &&
+			hooks.Add(reinterpret_cast<void*>(update), &UpdateLiquid, reinterpret_cast<void**>(&originalLiquidUpdate));
+	}
+
+	static bool AttachLiquidEffects(uintptr_t node, uintptr_t body)
+	{
+		const auto model = *reinterpret_cast<const uintptr_t*>(body + 0x540);
+		const auto handles = reinterpret_cast<const uint64_t*>(body + Layout::liquidEffects - 8);
+		if (!model) return false;
+		// One model worker and four damage overlays. Validate all five
+		// before giving the node ownership of any of them.
+		for (unsigned i = 0; i < 5; ++i)
+		{
+			const auto effect = handles[i] & 0x000FFFFFFFFFFFFFull;
+			if (!effect || effect == node || !IsReadableRange(effect, 0x98) ||
+				*reinterpret_cast<const uint64_t*>(effect + 0x30) != handles[i] ||
+				*reinterpret_cast<const uintptr_t*>(effect + 0x90) != model ||
+				(*reinterpret_cast<const uint32_t*>(effect + 0x14) & 4) ||
+				*reinterpret_cast<const uint64_t*>(effect + 0x40)) return false;
+			for (unsigned j = 0; j < i; ++j) if (handles[j] == handles[i]) return false;
+		}
+		for (unsigned i = 0; i < 5; ++i) attachChild(node, handles[i]);
+		return true;
+	}
+
+	static std::array<uint8_t, 79> LiquidScript(const BossCommands& commands, uint32_t identity, const Point& spot)
+	{
+		// Copy only the actor command, not the stage's follow-up messages.
+		// Expand the short X. The deck's Y (~37233) also needs a full integer.
+		std::array<uint8_t, 79> cmd{};
+		const auto source = commands.create;
+		std::memcpy(cmd.data(), source, 31);
+		cmd[1] = 76;
+		std::memcpy(cmd.data() + 11, &identity, 3);
+		cmd[26] = 19;
+		const int32_t pos[]{std::lround(spot.x), std::lround(spot.y), std::lround(spot.z)};
+		for (unsigned i = 0; i < 3; ++i)
+		{
+			cmd[31 + i*5] = 9;
+			std::memcpy(cmd.data() + 32 + i*5, &pos[i], 4);
+		}
+		std::memcpy(cmd.data()+46, source+44, 6); // facing
+		// Omit the phase and event procedures. Keep the player target,
+		// bind completion to a verified empty procedure and start active.
+		std::memcpy(cmd.data()+52, source+66, 17);
+		std::memcpy(cmd.data()+67, &commands.noop, 2);
+		// The stage creates a hidden opponent and wakes him by message.
+		// Explicit -w 1 makes the native initializer send that message itself.
+		constexpr uint8_t active[]{ 0x57, 'w', 0x94, 0x11, 0x3D, 0x01, 1, 0 };
+		std::memcpy(cmd.data()+69, active, sizeof(active));
+		return cmd;
+	}
+
+	static NpcSpawnStatus SpawnLiquid(uint32_t identity, const Point& spot, unsigned registered)
+	{
+		const auto owner = ActiveLiquid();
+		if (!LiquidFreeCombat(owner)) return NpcSpawnStatus::WrongEncounter;
+		auto binding = PlayerBinding(owner);
+		if (!binding || binding->function != liquidCallback || binding->context != owner)
+			return NpcSpawnStatus::WrongEncounter;
+		if (!*slotsInitialized || FreeRenderSlots(RavenReserve+1) <= RavenReserve)
+			return NpcSpawnStatus::RenderCapacityLow;
+		BossCommands commands{};
+		if (ResolveBossCommands(NpcProgramId::LiquidOcelot, commands)) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		auto cmd = LiquidScript(commands, identity, spot);
+		const auto saved = *binding;
+		const auto marker = RunWithPrivateBar(cmd.data(), owner, identity);
+		// Restore even on a constructor failure, before looking up the new node.
+		*liquidOwner = owner;
+		*binding = saved;
+		const auto node = FindActor(identity, LiquidProgram);
+		const auto body = Body(node, identity, LiquidProgram);
+		if (!body || *reinterpret_cast<const uint64_t*>(body + 0x10) != *reinterpret_cast<const uint64_t*>(node + 0x30))
+			return NpcSpawnStatus::ActorCaptureFailed;
+		auto& bar = *reinterpret_cast<uint64_t*>(body + Layout::liquidBar);
+		const bool privateBar = bar == marker;
+		if (privateBar) bar = *reinterpret_cast<const uint64_t*>(node + 0x30) ^ (1ULL << 63);
+		const auto state = reinterpret_cast<const int*>(body + Layout::liquidActive);
+		if (!AttachLiquidEffects(node, body))
+		{
+			TrainerLog::Write("Liquid model attachments unverified id=%06X", identity);
+			return NpcSpawnStatus::EffectsUnlinked;
+		}
+		if (!privateBar || state[0] != 1 || state[-1] || state[-2] || state[-3] != commands.noop ||
+			PlayerBinding(body) != binding || ActiveLiquid() != owner ||
+			!HasVitals(body, Layout::liquidStats, 0x31C) || !MoveActor(body, spot))
+		{
+			TrainerLog::Write("Liquid setup incomplete id=%06X active=%d callbacks=%d/%d/%d bar=%d",
+				identity, state[0], state[-3], state[-2], state[-1], privateBar);
+			requestDestroy(*reinterpret_cast<const uint64_t*>(node + 0x30));
+			return NpcSpawnStatus::ActorInitializationFailed;
+		}
+		Remember(NpcProgramId::LiquidOcelot, identity, body);
+		const auto stats = *reinterpret_cast<const uintptr_t*>(body + Layout::liquidStats);
+		auto& copy = spawned[tracked-1];
+		copy.liquidLife = copy.liquidBaseline = *reinterpret_cast<const int*>(stats + 0x314);
+		countAfterSpawn.store(registered + 1, std::memory_order_relaxed);
+		TrainerLog::Write("Liquid copy %06X live=%u life=%d at %.0f %.0f %.0f", identity, registered + 1,
+			copy.liquidLife, spot.x, spot.y, spot.z);
+		return NpcSpawnStatus::Success;
+	}
+
 	static uintptr_t ActiveMantis()
 	{
 		if (!mantisReady || !*mantisOwner) return 0;
@@ -2053,9 +2814,10 @@ namespace Boss
 
 	static NpcSpawnStatus Spawn(NpcProgramId profile, uint32_t identity, float x, float y, float z, uintptr_t motion)
 	{
+		const bool liquid = profile == NpcProgramId::LiquidOcelot;
 		const auto state = *reinterpret_cast<const uintptr_t*>(playerStateSlot);
 		if (!state || !IsReadableCommittedAddress(state + 0x3B) ||
-			std::abs(y) > 32767 || std::abs(x) > 1.e7f || std::abs(z) > 1.e7f)
+			std::abs(y) > (liquid ? 1.e7f : 32767.f) || std::abs(x) > 1.e7f || std::abs(z) > 1.e7f)
 			return NpcSpawnStatus::WrongEncounter;
 		const auto stage = reinterpret_cast<const char*>(state + 0x34);
 		const bool vamp = profile == NpcProgramId::Vamp;
@@ -2065,7 +2827,7 @@ namespace Boss
 		const bool wolfBeauty = profile == NpcProgramId::CryingWolfBeauty;
 		const bool mantis = profile == NpcProgramId::ScreamingMantisBeast;
 		const bool mantisBeauty = profile == NpcProgramId::ScreamingMantisBeauty;
-		if (std::memcmp(stage, (mantis || mantisBeauty) ? "s05a20l" : (wolf || wolfBeauty) ? "s04a30l" : (raven || ravenBeauty) ? "s03a70l" : vamp ? "s04a60l" : "s02a50l", 8))
+		if (std::memcmp(stage, liquid ? "s05a50l" : (mantis || mantisBeauty) ? "s05a20l" : (wolf || wolfBeauty) ? "s04a30l" : (raven || ravenBeauty) ? "s03a70l" : vamp ? "s04a60l" : "s02a50l", 8))
 			return NpcSpawnStatus::WrongEncounter;
 
 		const bool beauty = IsBeauty(profile);
@@ -2094,12 +2856,13 @@ namespace Boss
 		if (mantis) return SpawnMantis(identity, x, z, motion, registered);
 		if (wolf) return SpawnWolf(identity, x, z, motion, registered);
 		if (raven) return SpawnRaven(identity, x, z, motion, registered);
-		if (vamp)
+		if (vamp || liquid)
 		{
 			const auto player = reinterpret_cast<const float*>(motion + 0x10);
 			const float dx = x - player[0], dz = z - player[2];
 			Point spot{};
-			if (!FindVampSpot(motion, dx, dz, spot)) return NpcSpawnStatus::NoClearGround;
+			if (!FindFighterSpot(motion, dx, dz, spot, 0, program)) return NpcSpawnStatus::NoClearGround;
+			if (liquid) return SpawnLiquid(identity, spot, registered);
 			return SpawnVamp(identity, spot.x, spot.y, spot.z, registered);
 		}
 		if (beauty) return SpawnBeauty(profile, identity, x, y, z, registered);
@@ -3242,7 +4005,7 @@ static void RecoverOriginalVamp(uintptr_t body, uintptr_t motion)
 	if (!handle || handle != falling) { falling = handle; return; }
 	const float before = pos[1];
 	Boss::Point spot{};
-	if (!Boss::FindVampSpot(motion, 2400.f, 0.f, spot, body) || !MoveActor(body, spot)) return;
+	if (!Boss::FindFighterSpot(motion, 2400.f, 0.f, spot, body) || !MoveActor(body, spot)) return;
 	falling = 0;
 	TrainerLog::Write("Recovered original Vamp from Y=%.0f to %.0f %.0f %.0f", before, pos[0], pos[1], pos[2]);
 }
@@ -3303,7 +4066,7 @@ static void RecoverVamp(SpawnRecord& record, uintptr_t motion)
 	Boss::Point spot{};
 	const float length = std::hypot(dx, dz);
 	const float scale = length > 1.f ? 2400.f / length : 0.f;
-	if (!Boss::FindVampSpot(motion, scale ? dx * scale : 2400.f, dz * scale, spot, body)) return;
+	if (!Boss::FindFighterSpot(motion, scale ? dx * scale : 2400.f, dz * scale, spot, body)) return;
 
 	if (!MoveActor(body, spot)) return;
 	stall = {};
@@ -3334,6 +4097,7 @@ static void MaintainActors(uintptr_t motion)
 		!std::memcmp(reinterpret_cast<const char*>(state + 0x34), "s04a60l", 8) ? Boss::ActiveVampBody() : 0;
 	if (sample) RecoverOriginalVamp(original, motion);
 	bool prune = retirementPending;
+	bool checkedLiquid = false, liquidActive = false;
 	retirementPending = false;
 	for (size_t i = tracked; i > 0; --i)
 	{
@@ -3351,15 +4115,23 @@ static void MaintainActors(uintptr_t motion)
 		const bool raven = record.program == NpcProgramId::RagingRavenBeast;
 		const bool wolf = record.program == NpcProgramId::CryingWolfBeast;
 		const bool mantis = record.program == NpcProgramId::ScreamingMantisBeast;
+		const bool liquid = record.program == NpcProgramId::LiquidOcelot;
 		if (!IsBoss(record.program) || (!record.retire && record.program == NpcProgramId::LaughingOctopusBeast)) continue;
 		if (!StillOwned(record))
 		{
 			prune = true;
 			continue;
 		}
-		if (!record.retire && (!mantis || Boss::ActiveMantis()))
+		if (liquid && !checkedLiquid)
 		{
-			const auto stats = *reinterpret_cast<const uintptr_t*>(record.body + (mantis ? Layout::mantisStats : wolf ? Layout::wolfStats : vamp ? Layout::vampStats : raven ? Layout::ravenStats : Layout::beautyStats));
+			const auto owner = Boss::ActiveLiquid();
+			// Retire copies at the scripted handoff before Snake's paired exchange.
+			liquidActive = owner && *reinterpret_cast<const uint32_t*>(owner + 0x46D8) < 3;
+			checkedLiquid = true;
+		}
+		if (!record.retire && (!mantis || Boss::ActiveMantis()) && (!liquid || liquidActive))
+		{
+			const auto stats = *reinterpret_cast<const uintptr_t*>(record.body + (liquid ? Layout::liquidStats : mantis ? Layout::mantisStats : wolf ? Layout::wolfStats : vamp ? Layout::vampStats : raven ? Layout::ravenStats : Layout::beautyStats));
 			if (!stats || !IsReadableCommittedAddress(stats + 0x314) || !IsReadableCommittedAddress(stats + (vamp ? 0x32B : 0x323)))
 				continue;
 			const auto depleted = [stats](uintptr_t offset) {
@@ -3402,6 +4174,7 @@ static void MaintainActors(uintptr_t motion)
 static uintptr_t TeleportOriginal(const char* stage)
 {
 	if (Compatibility::coreIssue) return 0;
+	if (!std::memcmp(stage, "s05a50l", 8)) return Boss::ActiveLiquid();
 	if (!std::memcmp(stage, "s05a20l", 8))
 	{
 		if (const auto beauty = Boss::ActiveBeauty(Boss::MantisBeautyProgram)) return beauty;
@@ -3594,7 +4367,18 @@ bool Install(uintptr_t stateSlot)
 	});
 	Boss::beautyReady = !beauty;
 	const auto bar = registry ? registry : test("Boss health bar", Boss::InstallBossBar);
-	const auto slots = bar ? bar : test("Render slots", Boss::ResolveRenderSlots);
+	const auto render = registry ? registry : test("Render slots", Boss::ResolveRenderSlots);
+	const auto slots = bar ? bar : render;
+	const auto liquid = render ? render : teleport ? teleport : test("Liquid duel and cleanup", [](HookGroup& hooks) {
+		return Boss::InstallLiquid(hooks) && Boss::InstallLiquidPhases(hooks);
+	});
+	const auto duel = liquid ? liquid : test("Liquid duel controller", Boss::ResolveDuelController);
+	Boss::targetingIssue = duel ? duel : test("Liquid nearest target", Boss::InstallLiquidTargeting);
+	if (!liquid && !test("Liquid grab recovery", Boss::InstallLiquidRecovery))
+		test("Liquid idle recovery", Boss::InstallLiquidIdleRecovery);
+	if (!liquid) test("Liquid hit recovery", Boss::InstallLiquidHitRecovery);
+	if (!duel) test("Liquid duel get-up", Boss::InstallSnakeRecovery);
+	if (!duel) test("Liquid ending recovery", Boss::InstallLiquidEnding);
 	const auto fragments = slots ? slots : test("Fragment guard", Boss::InstallFragmentGuard);
 	const auto vamp = fragments ? fragments : teleport ? teleport : test("Vamp cleanup and damage", [](HookGroup& hooks) {
 		return Boss::InstallVamp(hooks) && Boss::InstallDamage(hooks, Id::Vamp);
@@ -3631,6 +4415,7 @@ bool Install(uintptr_t stateSlot)
 		case Id::HavenTrooper: issue = frog; break;
 		case Id::LaughingOctopusBeast: issue = octopus; break;
 		case Id::Vamp: issue = vamp; break;
+		case Id::LiquidOcelot: issue = liquid; break;
 		case Id::RagingRavenBeast: issue = raven; break;
 		case Id::CryingWolfBeast: issue = wolf; break;
 		case Id::ScreamingMantisBeast: issue = mantis; break;
@@ -3647,12 +4432,34 @@ bool Install(uintptr_t stateSlot)
 	return any;
 }
 
+static NpcSpawnStatus RecoverDuel(uintptr_t motion)
+{
+	char stage[9]{};
+	if (!Boss::liquidStance.enter && !Boss::liquidHitWait && !Boss::snakeDown && !Boss::queueLiquidAction) return NpcSpawnStatus::UnsupportedSpawnProfile;
+	if (!CurrentStage(stage) || std::strcmp(stage, "s05a50l")) return NpcSpawnStatus::WrongEncounter;
+	const auto owner = Boss::ActiveLiquid();
+	if (!owner) return NpcSpawnStatus::WrongEncounter;
+	if (Boss::RecoverSlowDuel(owner, motion)) return NpcSpawnStatus::BothRecoveryRequested;
+	const bool stand = Boss::RequestSnakeGetUp(owner, motion);
+	unsigned requested = Boss::RecoverLiquidFighter(owner) ? 1u : 0u;
+	for (size_t i = 0; i < tracked; ++i)
+	{
+		const auto& r = spawned[i];
+		if (r.program == NpcProgramId::LiquidOcelot && !r.retire && r.liquidLife > 0 &&
+			r.body != owner && StillOwned(r) && Boss::RecoverLiquidFighter(r.body)) ++requested;
+	}
+	TrainerLog::Write("Duel recovery: Snake get-up=%d Liquid fighters=%u", stand, requested);
+	if (stand) return requested ? NpcSpawnStatus::BothRecoveryRequested : NpcSpawnStatus::SnakeRecoveryRequested;
+	return requested ? NpcSpawnStatus::LiquidRecoveryRequested : NpcSpawnStatus::NoDuelRecovery;
+}
+
 static NpcSpawnStatus Dispatch(uintptr_t motion, const Request& request)
 {
 	if (GetTickCount64() > request.deadline) return NpcSpawnStatus::Expired;
 	PruneRecords();
 	if (request.program == NpcProgramId::DeleteSpawned) return DeleteSpawned();
 	if (request.program == NpcProgramId::TeleportToPlayer) return TeleportToPlayer(motion);
+	if (request.program == NpcProgramId::RecoverDuel) return RecoverDuel(motion);
 	if (Compatibility::Issue(request.program)) return NpcSpawnStatus::UnsupportedSpawnProfile;
 	char stage[9]{};
 	if (!CurrentStage(stage)) return NpcSpawnStatus::WrongEncounter;
@@ -3695,6 +4502,9 @@ void ProcessQueue(uintptr_t motion)
 {
 	const auto current = status.load(std::memory_order_acquire);
 	if (current == NpcSpawnStatus::Running) return;
+	// A manual recovery may be the first request after loading the trainer.
+	// It must not depend on Remember() having registered a copy this session.
+	if (Boss::endingRequest.owner) Boss::CompleteEndingMotion(Boss::ActiveLiquid());
 	if (Pmc::detachedCount) Pmc::RetireDetachedItems();
 	if (retirementPending || tracked || Boss::vampReady) MaintainActors(motion);
 	if (current != NpcSpawnStatus::Queued)
@@ -3782,6 +4592,12 @@ static const char* Unavailable(const NpcDefinition& npc, const char* stage)
 			return !std::strcmp(stage,"s04a30l") && Boss::ActiveWolf() ? nullptr : "Requires the Crying Wolf Beast fight.";
 		case NpcProgramId::CryingWolfBeauty:
 			return !std::strcmp(stage,"s04a30l") && Boss::ActiveBeauty(Boss::WolfBeautyProgram) ? nullptr : "Requires the Crying Wolf Beauty fight.";
+		case NpcProgramId::LiquidOcelot:
+			{
+			const auto owner = !std::strcmp(stage, "s05a50l") ? Boss::ActiveLiquid() : 0;
+			if (!owner) return "Requires the active Liquid Ocelot duel.";
+			return Boss::LiquidFreeCombat(owner) ? nullptr : "Spawning pauses during transitions and the final slow exchange.";
+		}
 		case NpcProgramId::Vamp:
 			return !std::strcmp(stage,"s04a60l") && Boss::vampReady && Boss::VampActive() ? nullptr : "Requires the Vamp fight.";
 		case NpcProgramId::RagingRavenBeast:
@@ -3806,6 +4622,7 @@ struct MenuPreview
 	const char* reasons[IM_ARRAYSIZE(g_NpcDefinitions)]{};
 	int first = -1;
 	bool hasBoss = false;
+	bool hasDuel = false;
 };
 enum class PreviewState { Idle, Requested, Ready };
 static std::atomic<PreviewState> previewState{PreviewState::Idle};
@@ -3816,6 +4633,11 @@ void RefreshPreview()
 	if (previewState.load(std::memory_order_acquire) != PreviewState::Requested) return;
 	MenuPreview next{};
 	if (!CurrentStage(next.stage)) next.stage[0] = 0;
+	if (!std::strcmp(next.stage, "s05a50l"))
+	{
+		__try { next.hasDuel = Boss::ActiveLiquid() != 0; }
+		__except (EXCEPTION_EXECUTE_HANDLER) { next.hasDuel = false; }
+	}
 	for (int i = 0; i < IM_ARRAYSIZE(g_NpcDefinitions); ++i)
 	{
 		const auto& row = g_NpcDefinitions[i];
@@ -3937,6 +4759,7 @@ void DrawTab(float scale)
 	const auto& npc = g_NpcDefinitions[selected];
 	const bool boss = IsBoss(npc.programId);
 	const bool vamp = npc.programId == NpcProgramId::Vamp;
+	const bool liquid = npc.programId == NpcProgramId::LiquidOcelot;
 	const bool raven = npc.programId == NpcProgramId::RagingRavenBeast;
 	const bool wolf = npc.programId == NpcProgramId::CryingWolfBeast;
 	const bool frog = npc.programId == NpcProgramId::HavenTrooper;
@@ -3946,7 +4769,7 @@ void DrawTab(float scale)
 	else ImGui::Text("Shared spawn limit: %u NPCs", SpawnLimit);
 	ImGui::SetNextItemWidth(300 * scale);
 	const float minimum = raven ? 3600.f : wolf ? 3000.f : npc.programId == NpcProgramId::ScreamingMantisBeast ? 2200.f :
-		frog ? 1200.f : vamp ? 1100.f : 300.f;
+		frog ? 1200.f : liquid ? 1400.f : vamp ? 1100.f : 300.f;
 	if (distance < minimum) distance = minimum;
 	ImGui::SliderFloat("Spawn Distance", &distance, minimum, 5000.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
 	ImGui::BeginDisabled(!correctStage || atLimit);
@@ -3976,6 +4799,35 @@ void DrawTab(float scale)
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 		ImGui::SetTooltip("Brings trainer spawns and the active original boss near Snake.");
 	ImGui::EndDisabled();
+	if (liquid || !std::strcmp(stage, "s05a50l"))
+	{
+		ImGui::BeginDisabled(busy || (!Boss::liquidStance.enter && !Boss::liquidHitWait && !Boss::snakeDown && !Boss::queueLiquidAction) || !preview->hasDuel || std::strcmp(stage, "s05a50l") != 0);
+		if (ImGui::Button("Recover Duel"))
+		{
+			pending = {NpcProgramId::RecoverDuel, 0.f, GetTickCount64() + 30000};
+			status.store(NpcSpawnStatus::Queued, std::memory_order_release);
+		}
+		ImGui::EndDisabled();
+		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+		{
+			const char* snake = Boss::snakeDown ? "Helps Snake get up if the prompt is missing." : "Snake recovery unavailable for this build.";
+			const char* opponent = Boss::liquidStance.enter && Boss::liquidHitWait ? "Helps Liquid or his copies resume fighting if he gets stuck after a hit or grab." :
+				Boss::liquidStance.enter ? "Helps Liquid or his copies resume fighting if he gets stuck after a grab." :
+				Boss::liquidHitWait ? "Helps Liquid or his copies resume fighting if he gets stuck after a hit." : "Liquid recovery unavailable for this build.";
+			ImGui::SetTooltip("%s\n%s%s", snake, opponent,
+				Boss::queueLiquidAction ? "\nResumes a stalled final exchange or ending." : "");
+		}
+		bool nearest = Boss::targetNearestLiquid.load(std::memory_order_relaxed);
+		ImGui::BeginDisabled(Boss::targetingIssue != nullptr);
+		if (ImGui::Checkbox("Target nearest Liquid Ocelot", &nearest))
+			Boss::targetNearestLiquid.store(nearest, std::memory_order_relaxed);
+		ImGui::EndDisabled();
+		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+		{
+			if (Boss::targetingIssue) ImGui::SetTooltip("Targeting unavailable: %s", Boss::targetingIssue);
+			else ImGui::SetTooltip("Face the closest active Liquid, including the original, while fighting freely.");
+		}
+	}
 	if (vamp || inVampArena)
 	{
 		bool assist = vampCollisionAssist.load(std::memory_order_relaxed);
@@ -3999,6 +4851,8 @@ void DrawTab(float scale)
 	}
 	else if (raven)
 		ImGui::TextWrapped("Spawns in flight. Only the original Raven advances the fight. Delete copies before unloading the trainer.");
+	else if (liquid)
+		ImGui::TextWrapped("Copies fight independently. Only the original controls the life bar and duel phases. Delete copies before unloading the trainer.");
 	else if (vamp)
 		ImGui::TextWrapped("Copies disappear when life or psyche reaches zero. Only the original Vamp revives and can finish the encounter. Delete copies before unloading the trainer.");
 	else if (boss)
@@ -4011,6 +4865,10 @@ void DrawTab(float scale)
 	case NpcSpawnStatus::Queued: ImGui::TextUnformatted("Queued. Resume gameplay within 30 seconds."); break;
 	case NpcSpawnStatus::Running: ImGui::TextUnformatted("Processing request..."); break;
 	case NpcSpawnStatus::NothingToDelete: ImGui::TextUnformatted("No active spawns from this trainer session."); break;
+	case NpcSpawnStatus::LiquidRecoveryRequested: ImGui::TextUnformatted("Requested recovery for Liquid."); break;
+	case NpcSpawnStatus::SnakeRecoveryRequested: ImGui::TextUnformatted("Requested Snake to get up."); break;
+	case NpcSpawnStatus::BothRecoveryRequested: ImGui::TextUnformatted("Requested recovery for Snake and Liquid."); break;
+	case NpcSpawnStatus::NoDuelRecovery: ImGui::TextUnformatted("No matching recovery available. No changes made."); break;
 	case NpcSpawnStatus::NothingToTeleport: ImGui::TextUnformatted("No active boss or trainer spawns to teleport."); break;
 	case NpcSpawnStatus::Teleported:
 		ImGui::Text("Teleported %u of %u NPCs near Snake.", teleportedCount.load(), teleportTotal.load());
@@ -4026,6 +4884,7 @@ void DrawTab(float scale)
 	case NpcSpawnStatus::Success:
 		if (IsBoss(pending.program))
 			ImGui::TextColored(ImVec4(0.3f, 1, 0.3f, 1), "%s after last spawn: %u/%u (including original)",
+				pending.program == NpcProgramId::LiquidOcelot ? "Liquid Ocelots" :
 				pending.program == NpcProgramId::CryingWolfBeast ? "Wolves" :
 				pending.program == NpcProgramId::ScreamingMantisBeast ? "Mantises" :
 				pending.program == NpcProgramId::RagingRavenBeast ? "Ravens" : pending.program == NpcProgramId::Vamp ? "Vamps" :
