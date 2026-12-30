@@ -135,6 +135,15 @@ struct RavenActions
 
 // Accessed only on the player update thread. Never infer ownership from
 // an actor's class, stage, position or generated ID range.
+namespace Boss { struct Point { float x, y, z; }; }
+struct FrogPost
+{
+	uintptr_t cursor{};
+	uint32_t path{};
+	Boss::Point home{}, turn{};
+	bool applied{};
+};
+
 struct SpawnRecord
 {
 	uint64_t handle;
@@ -148,6 +157,8 @@ struct SpawnRecord
 	} stall{};
 	RavenActions raven{};
 	int liquidLife{}, liquidBaseline{};
+	FrogPost post{};
+	unsigned lethalSamples{};
 };
 static constexpr size_t MaxManagerSlots = 1024;
 static constexpr size_t RegistrySize = 1024;
@@ -1092,7 +1103,6 @@ namespace Boss
 
 	// s04a60l uses Y-up motion centers. Vamp's standing capsule has a
 	// 450 radius and 850 half-height (motion +154 and +152 respectively).
-	struct Point { float x, y, z; };
 	using TrainerFlight::SweepResult;
 	static constexpr float VampRadius = 450.f, VampHalfHeight = 850.f;
 
@@ -2934,6 +2944,7 @@ static ProcessBodyRemoval processBodyRemoval{};
 using EquipmentTransform = int(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 static EquipmentTransform originalEquipmentTransform{};
 static uintptr_t attachedItemUpdate{};
+static uintptr_t modelEffectUpdate{};
 static thread_local ULONGLONG lastSoldierRemoval{};
 
 // A magazine can be created after its controller has already drained
@@ -3045,7 +3056,8 @@ static bool Install(HookGroup& hooks)
 	// DownedSoldier_RegisterAndInitialize (+8C03E0), before the 64-slot search.
 	const auto bodies = Signature("Soldier.downedManager", "4C 8B 15 ?? ?? ?? ?? 45 8B E9 8B BC 24 A0 00 00 00 44 8B E2 8B 84 24 A8 00 00 00 48 8B D9 89 B9 0C 44 00 00 89 81 10 44 00 00");
 	const auto bodyUpdate = Signature("Soldier.bodyRemoval", "40 53 48 83 EC 20 8B 91 04 44 00 00 48 8B D9 8B 89 08 44 00 00 8B C2 C1 E8 1D A8 01 74 ?? 0F BA F1 09 81 C9 11 20 00 00");
-	if (!init || !lookup || !release || !bodies || !bodyUpdate || !requestDestroy) return false;
+	modelEffectUpdate = Signature("Soldier.modelEffectUpdate", "48 8B C4 55 53 57 41 54 41 55 41 57 48 8D 6C 24 ?? 48 81 EC ?? ?? 00 00 4C 8B 81 A0 00 00 00 48 8B D9 44 8B A9 A8 00 00 00");
+	if (!init || !lookup || !release || !bodies || !bodyUpdate || !modelEffectUpdate || !requestDestroy) return false;
 	processBodyRemoval = reinterpret_cast<ProcessBodyRemoval>(bodyUpdate);
 	downedManagerSlot = reinterpret_cast<const uintptr_t*>(ReassembleRelativeTarget(bodies, 3, 7));
 	historySlot = reinterpret_cast<const uintptr_t*>(ReassembleRelativeTarget(release, 3, 7));
@@ -3272,6 +3284,46 @@ static bool ReleaseEquipment(uintptr_t actor)
 	return !hasItems && (!IsReadableCommittedAddress(node + 0x37) || *generation != handle);
 }
 
+// +8FC580 saves the first effect at +DF0. +8A6FF0 can attach another
+// without saving its handle. Both read through the model slot at +540
+// on every update (+AE198D), even after the soldier has died.
+static bool ReleaseModelEffects(uintptr_t actor)
+{
+	constexpr uint64_t mask = 0x000FFFFFFFFFFFFFull;
+	const auto owner = *reinterpret_cast<const uint64_t*>(actor + 0x10);
+	const auto parent = owner & mask;
+	if (!parent || !requestDestroy || !modelEffectUpdate || !IsReadableRange(parent, 0x98) ||
+		*reinterpret_cast<const uint64_t*>(parent + 0x30) != owner ||
+		*reinterpret_cast<const uintptr_t*>(parent + 0x90) != actor) return false;
+
+	const auto release = [actor](uintptr_t node, uint64_t handle) {
+		if (!IsReadableRange(node, 0xA8) ||
+			*reinterpret_cast<const uintptr_t*>(node + 0xA0) != actor + 0x540) return false;
+		requestDestroy(handle);
+		return !IsReadableRange(node + 0x30, 8) ||
+			*reinterpret_cast<const uint64_t*>(node + 0x30) != handle;
+	};
+	auto child = *reinterpret_cast<const uintptr_t*>(parent + 0x38);
+	for (unsigned count = 0; child; ++count)
+	{
+		if (count >= 64 || !IsReadableRange(child, 0x50)) return false;
+		// Unlinking changes the sibling links.
+		const auto next = *reinterpret_cast<const uintptr_t*>(child + 0x48);
+		if (*reinterpret_cast<const uintptr_t*>(child + 8) == modelEffectUpdate)
+		{
+			const auto handle = *reinterpret_cast<const uint64_t*>(child + 0x30);
+			if ((handle & mask) != child || !release(child, handle)) return false;
+		}
+		child = next;
+	}
+	// A detached effect can still be scheduled. Ignore recycled handles.
+	const auto saved = *reinterpret_cast<const uint64_t*>(actor + 0xDF0);
+	const auto node = saved & mask;
+	if (!node || !IsReadableRange(node, 0x38) ||
+		*reinterpret_cast<const uint64_t*>(node + 0x30) != saved) return true;
+	return *reinterpret_cast<const uintptr_t*>(node + 8) == modelEffectUpdate && release(node, saved);
+}
+
 static bool DestroySoldier(uintptr_t actor)
 {
 	using Destroy = void*(__fastcall*)(uintptr_t, unsigned);
@@ -3279,7 +3331,7 @@ static bool DestroySoldier(uintptr_t actor)
 	// Attached items (+B61E00 -> +9B6290) still read the model while
 	// history is draining. Retire them before either model can disappear.
 	if (!destroy || !HistoryReleased(actor) || !ReleaseEquipment(actor) ||
-		!DownedBodiesReleased(actor)) return false;
+		!ReleaseModelEffects(actor) || !DownedBodiesReleased(actor)) return false;
 	const auto manager = *reinterpret_cast<const uintptr_t*>(managerSlot);
 	if (manager && IsReadableCommittedAddress(manager + 0x87))
 	{
@@ -3470,7 +3522,7 @@ using BeginPatrol = void(__fastcall*)(uintptr_t);
 static BeginPatrol beginPatrol{};
 // FROGs use the state machine at +E7D0, not the generic soldier action
 // layers at +38. Start their native patrol once, after squad registration.
-static bool StartFrog(uintptr_t actor)
+static bool StartFrog(uintptr_t actor, const FrogPost& post)
 {
 	if (!(*reinterpret_cast<const uint32_t*>(actor + Layout::patrolFlags) & 0x10)) return false;
 	const auto machine = *reinterpret_cast<const uintptr_t*>(actor + 0xE7D0);
@@ -3482,9 +3534,14 @@ static bool StartFrog(uintptr_t actor)
 		!*reinterpret_cast<const uintptr_t*>(actor + 0x42B8)) return false;
 	if (!beginPatrol || *reinterpret_cast<const uintptr_t*>(actor) != frogVtable) return false;
 	beginPatrol(actor);
-	TrainerLog::Write("FROG startup state=%u route=%06X",
-		*reinterpret_cast<const uint32_t*>(machine + 8), *reinterpret_cast<const uint32_t*>(route + 0x74));
-	return true;
+	const auto state = *reinterpret_cast<const uint32_t*>(machine + 8);
+	const auto path = *reinterpret_cast<const uint32_t*>(route + 0x74);
+	TrainerLog::Write("FROG startup state=%u route=%06X", state, path);
+	// Soldier_SelectInitialState (+831A60) can enter alert states 3/4
+	// directly. There is no patrol waypoint until the squad stands down.
+	// Keep the local post for that transition, but reject a missing or
+	// unrelated route when the soldier actually starts on patrol.
+	return !post.path || post.applied || (!path && (state == 3 || state == 4));
 }
 
 static const FrogProfile* FrogStage(const char* stage)
@@ -3575,6 +3632,118 @@ static FrogPatrol ActOnePatrol(const Boss::Point& spot)
 	return {0x329E90, 0x83A753, 0x0FA73B};
 }
 
+// s02a60l allocates squad slots across the entire map. A missing patrol
+// falls back to that squad's nearest path, including scripted cliff jumps.
+// Use the first squad's two stationary routines, preserving their native
+// actions and timers. Only the copy's resolved coordinates are local.
+static constexpr uint32_t ActTwoPatrol = 0x16B6AE, ActTwoGuard = 0x16BEAE;
+// s05a10l, area 329E31. Route 132 starts with a stationary sentry
+// action. Its later scripted handoff belongs to the native encounter.
+static constexpr uint32_t DeckGuard = 0x010A96;
+using SetWaypoint = void(__fastcall*)(uintptr_t, int);
+static SetWaypoint originalWaypoint{};
+static bool localPostsReady{};
+
+static bool NeedsDeckGuard()
+{
+	int balance = 0;
+	for (size_t i = 0; i < tracked; ++i)
+	{
+		const auto& record = spawned[i];
+		if (record.program == NpcProgramId::HavenTrooper && !record.retire)
+			balance += record.post.path == DeckGuard ? 1 : -1;
+	}
+	return balance <= 0;
+}
+
+static Boss::Point DeckPost(Boss::Point center)
+{
+	// Deck waypoints are 250 above the floor. GroundSpot adds 700 + 12.
+	center.y -= 462.f;
+	return center;
+}
+
+static FrogPost MakePost(uintptr_t motion, Boss::Point center, bool patrol)
+{
+	FrogPost post{};
+	post.path = ActTwoGuard;
+	post.home = post.turn = {center.x, center.y - 700.f, center.z};
+	if (!patrol) return post;
+	const auto player = reinterpret_cast<const float*>(motion + 0x10);
+	const float heading = std::atan2(center.z - player[2], center.x - player[0]);
+	for (float offset : {0.f, 0.785398f, -0.785398f, 1.570796f, -1.570796f})
+	{
+		const float dx = 3200.f * std::cos(heading + offset), dz = 3200.f * std::sin(heading + offset);
+		Boss::Point end{}, mid{};
+		if (!Boss::GroundSpot(motion, center.x + dx, center.z + dz, 400.f, 700.f, end) ||
+			std::abs(end.y - center.y) > 500.f ||
+			!Boss::GroundSpot(motion, center.x + dx * .5f, center.z + dz * .5f, 400.f, 700.f, mid) ||
+			std::abs(mid.y - (center.y + end.y) * .5f) > 180.f) continue;
+		if (Boss::Trace(motion, center, end, 400.f) != Boss::SweepResult::Clear ||
+			Boss::Trace(motion, {center.x,center.y+300.f,center.z}, {end.x,end.y+300.f,end.z}, 400.f)
+				!= Boss::SweepResult::Clear) continue;
+		post.path = ActTwoPatrol;
+		post.turn = {end.x, end.y - 700.f, end.z};
+		break;
+	}
+	return post;
+}
+
+static void PlaceWaypoint(FrogPost& post, int index)
+{
+	const auto& target = post.path == ActTwoPatrol && (index == 1 || index == 2) ? post.turn : post.home;
+	auto& point = *reinterpret_cast<Boss::Point*>(post.cursor);
+	auto& look = *reinterpret_cast<Boss::Point*>(post.cursor + 0x10);
+	look.x += target.x - point.x;
+	look.y += target.y - point.y;
+	look.z += target.z - point.z;
+	point = target;
+	post.applied = true;
+}
+
+static void __fastcall SetLocalWaypoint(uintptr_t cursor, int index)
+{
+	originalWaypoint(cursor, index);
+	if (!actorThread || !tracked) return;
+	const auto path = *reinterpret_cast<const uint32_t*>(cursor + 0x44);
+	if (path != ActTwoPatrol && path != ActTwoGuard && path != DeckGuard) return;
+	for (size_t k = 0; k < tracked; ++k)
+	{
+		auto& record = spawned[k];
+		auto& post = record.post;
+		if (post.cursor != cursor || post.path != path || record.retire ||
+			record.program != NpcProgramId::HavenTrooper) continue;
+		const auto actor = record.body;
+		if (*reinterpret_cast<const uintptr_t*>(cursor - 0x28) != actor ||
+			*reinterpret_cast<const uintptr_t*>(actor) != frogVtable ||
+			*reinterpret_cast<const uint64_t*>(actor + 0x10) != record.handle ||
+			*reinterpret_cast<const uint32_t*>(actor + 0x18) != record.identity ||
+			*reinterpret_cast<const uintptr_t*>(actor + 0x42D8) + 0x30 != cursor) return;
+		// Keep only the guard's normal route on its first action. Combat
+		// and pursuit use their own state and remain under game control.
+		if (path == DeckGuard && index != 0) originalWaypoint(cursor, 0);
+		PlaceWaypoint(post, index);
+		return;
+	}
+}
+
+static void MovePost(SpawnRecord& record, uintptr_t motion, const Boss::Point& spot)
+{
+	auto& post = record.post;
+	const auto cursor = post.cursor;
+	if (!cursor || *reinterpret_cast<const uintptr_t*>(record.body + 0x42D8) + 0x30 != cursor ||
+		!IsReadableRange(cursor - 0x28, 0x80) || *reinterpret_cast<const uintptr_t*>(cursor - 0x28) != record.body) return;
+	if (post.path == DeckGuard) post.home = post.turn = DeckPost(spot);
+	else
+	{
+		const auto local = MakePost(motion, spot, post.path == ActTwoPatrol);
+		post.home = local.home;
+		post.turn = local.turn;
+	}
+	if (*reinterpret_cast<const uint32_t*>(cursor + 0x44) == post.path)
+		PlaceWaypoint(post, *reinterpret_cast<const uint16_t*>(cursor + 0x30));
+}
+
 static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t motion)
 {
 	char stage[9]{};
@@ -3592,10 +3761,25 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 	// encounter sets +45AC bit 28 and bypasses normal patrol selection.
 	auto local = *profile;
 	local.args[0] = identity;
-	const auto path = !std::strcmp(stage, "s01a40l") ? ActOnePatrol(spot) : FrogPatrol{};
+	const bool actTwo = !std::strcmp(stage, "s02a60l");
+	auto path = !std::strcmp(stage, "s01a40l") ? ActOnePatrol(spot) : FrogPatrol{};
+	FrogPost post{};
+	if (actTwo)
+	{
+		if (!localPostsReady) return NpcSpawnStatus::UnsupportedSpawnProfile;
+		post = MakePost(motion, spot, tracked % 2 == 0);
+		path = {0x221E34, post.path, 0};
+		local.args[8] = post.path;
+	}
+	else if (!std::strcmp(stage, "s05a10l") && localPostsReady && NeedsDeckGuard())
+	{
+		post.path = DeckGuard;
+		post.home = post.turn = DeckPost(spot);
+		local.args[7] = local.args[8] = local.args[10] = DeckGuard;
+	}
 	const auto squad = FrogController(path.area);
 	if (!squad) return NpcSpawnStatus::RegistryFull;
-	if (path.area)
+	if (path.area && !actTwo)
 	{
 		local.args[1] = local.args[3] = path.patrol;
 		local.args[5] = path.alert;
@@ -3633,18 +3817,30 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 						std::memcpy(reinterpret_cast<void*>(actor + offset), &ref, sizeof(ref));
 				};
 				restore(0x4640, patrol);
-				restore(0x4694, alert);
+				if (!actTwo) restore(0x4694, alert);
 			}
 		}
 		const auto combat = *reinterpret_cast<const uintptr_t*>(actor+Layout::soldierStats);
-		if (!combat || !ControllerContainsActor(controller,actor) || !*reinterpret_cast<const uintptr_t*>(actor+Layout::navigation) ||
-			!StartFrog(actor) || !MoveActor(actor,spot))
+		if (!combat || !ControllerContainsActor(controller,actor) || !*reinterpret_cast<const uintptr_t*>(actor+Layout::navigation))
 		{
 			DiscardSoldier(NpcProgramId::HavenTrooper, identity, actor);
 			return NpcSpawnStatus::ActorInitializationFailed;
 		}
-		reinterpret_cast<void(__fastcall*)(uintptr_t)>(restoreActorVitalsAddress)(combat);
+		// Own the copy before StartFrog can resolve its first waypoint.
 		Remember(NpcProgramId::HavenTrooper,identity,actor);
+		auto& owned = spawned[tracked-1].post;
+		if (post.path)
+		{
+			post.cursor = *reinterpret_cast<const uintptr_t*>(actor + 0x42D8) + 0x30;
+			owned = post;
+		}
+		if (!StartFrog(actor, owned) || !MoveActor(actor,spot))
+		{
+			--tracked;
+			DiscardSoldier(NpcProgramId::HavenTrooper, identity, actor);
+			return NpcSpawnStatus::ActorInitializationFailed;
+		}
+		reinterpret_cast<void(__fastcall*)(uintptr_t)>(restoreActorVitalsAddress)(combat);
 		TrainerLog::Write("FROG stage=%s id=%08X position=%.0f %.0f %.0f",stage,identity,spot.x,spot.y,spot.z);
 		return NpcSpawnStatus::Success;
 	}
@@ -4083,6 +4279,23 @@ static bool RemoveBossCopy(const SpawnRecord& record)
 	return true;
 }
 
+// Require sustained depletion of initialized life. A zero psyche alone
+// is sleep and must leave the soldier available for a teammate to revive.
+static bool FrogKilled(SpawnRecord& record)
+{
+	const auto slot = record.body + Layout::soldierStats;
+	if (Layout::soldierStats && IsReadableRange(slot, sizeof(uintptr_t)))
+	{
+		const auto stats = *reinterpret_cast<const uintptr_t*>(slot);
+		if (stats && IsReadableRange(stats + 0x314, 8) &&
+			*reinterpret_cast<const int*>(stats + 0x318) > 0 &&
+			*reinterpret_cast<const int*>(stats + 0x314) <= 0)
+			return ++record.lethalSamples >= 7; // six 250 ms intervals
+	}
+	record.lethalSamples = 0;
+	return false;
+}
+
 static void MaintainActors(uintptr_t motion)
 {
 	// A late life/psyche write can bypass the hit hook. Recheck owned
@@ -4104,11 +4317,17 @@ static void MaintainActors(uintptr_t motion)
 		auto& record = spawned[i - 1];
 		if (record.program == NpcProgramId::HavenTrooper || record.program == NpcProgramId::SouthAmericaPMC)
 		{
-			if (record.retire)
+			if (!record.retire && (!sample || record.program != NpcProgramId::HavenTrooper)) continue;
+			if (!StillOwned(record))
 			{
-				if (StillOwned(record) && !Pmc::DestroySoldier(record.body)) retirementPending = true;
-				else prune = true;
+				prune = true;
+				continue;
 			}
+			if (!record.retire && !FrogKilled(record)) continue;
+			if (!record.retire) TrainerLog::Write("Retiring killed FROG id=%08X", record.identity);
+			record.retire = true;
+			if (!Pmc::DestroySoldier(record.body)) retirementPending = true;
+			else prune = true;
 			continue;
 		}
 		const bool vamp = record.program == NpcProgramId::Vamp;
@@ -4257,12 +4476,14 @@ static NpcSpawnStatus TeleportToPlayer(uintptr_t motion)
 			const float angle = 6.2831853f * index / (8 + 4 * ring);
 			const float range = 2200.f + 1500.f * ring;
 			Boss::Point spot{};
-			const auto findSpot = *reinterpret_cast<const uintptr_t*>(body) == Boss::wolfVtable ? Boss::GroundSpot : Boss::ClearSpot;
+			const bool localPost = record && record->post.cursor;
+			const auto findSpot = localPost || *reinterpret_cast<const uintptr_t*>(body) == Boss::wolfVtable ? Boss::GroundSpot : Boss::ClearSpot;
 			if (!findSpot(motion, player[0] + range * std::cos(angle), player[2] + range * std::sin(angle),
-				radius, height, spot)) continue;
+				localPost ? 400.f : radius, localPost ? 700.f : height, spot)) continue;
 			if (MoveActor(body, spot))
 			{
 				if (record) record->stall = {};
+				if (localPost) Pmc::MovePost(*record, motion, spot);
 				++moved;
 			}
 			break;
@@ -4402,6 +4623,11 @@ bool Install(uintptr_t stateSlot)
 	});
 	pmcReady = !soldiers;
 	const auto frog = soldiers ? soldiers : gcl ? gcl : teleport ? teleport : test("FROG patrol", InstallPatrol);
+	Pmc::localPostsReady = !frog && !test("FROG local patrols", [](HookGroup& hooks) {
+		const auto waypoint = Signature("FROG.waypoint", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F9 8B F2 48 8B 49 50 E8 ?? ?? ?? ?? 48 8B D0 48 8B CF 48 8B D8 E8 ?? ?? ?? ?? 48 8D 4F 10");
+		return waypoint && hooks.Add(reinterpret_cast<void*>(waypoint), &Pmc::SetLocalWaypoint,
+			reinterpret_cast<void**>(&Pmc::originalWaypoint));
+	});
 	bool any = false;
 	for (size_t i = 0; i < IM_ARRAYSIZE(g_NpcDefinitions); ++i)
 	{
@@ -4550,6 +4776,7 @@ static const char* ScriptIssue(NpcProgramId program, const char* stage)
 	{
 		const auto profile = Pmc::FrogStage(stage);
 		if (!profile) return "Requires a FROG squad in s01a40l, s02a50l, s02a60l, s04a30l, s05a10l or s05a20l.";
+		if (!std::strcmp(stage, "s02a60l") && !Pmc::localPostsReady) return "Local FROG patrols unavailable for this game build.";
 		uint8_t script[256]{};
 		return Pmc::FrogCommand(*profile, script) ? nullptr : "FROG spawn command missing, changed or ambiguous.";
 	}
