@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -68,7 +69,7 @@ static constexpr NpcDefinition g_NpcDefinitions[] =
 	{ "Act 1 - Middle East", "PMC (Middle East)", NpcProgramId::MiddleEastPMC, false },
 	{ "Act 2 - South America", "Laughing Octopus (Beast)", NpcProgramId::LaughingOctopusBeast, true },
 	{ "Act 2 - South America", "Laughing Octopus (Beauty)", NpcProgramId::LaughingOctopusBeauty, true },
-	{ "Act 2 - South America", "Rebel", NpcProgramId::SouthAmericaRebel, false },
+	{ "Act 2 - South America", "Rebel", NpcProgramId::SouthAmericaRebel, true },
 	{ "Act 2 - South America", "PMC (South America)", NpcProgramId::SouthAmericaPMC, true },
 	{ "Act 3 - Eastern Europe", "PMC (Eastern Europe)", NpcProgramId::EasternEuropePMC, false },
 	{ "Act 3 - Eastern Europe", "Raging Raven (Beast)", NpcProgramId::RagingRavenBeast, true },
@@ -115,11 +116,20 @@ enum class NpcSpawnStatus : uint32_t
 	BothRecoveryRequested,
 };
 
+enum class Attitude : uint8_t { Hostile, Friendly, Passive };
+
+static constexpr bool IsSoldier(NpcProgramId program)
+{
+	return program == NpcProgramId::HavenTrooper || program == NpcProgramId::SouthAmericaPMC ||
+		program == NpcProgramId::SouthAmericaRebel;
+}
+
 struct Request
 {
 	NpcProgramId program;
 	float distance;
 	ULONGLONG deadline;
+	Attitude attitude{};
 };
 static Request pending{};
 static std::atomic<NpcSpawnStatus> status{NpcSpawnStatus::Idle};
@@ -159,6 +169,8 @@ struct SpawnRecord
 	int liquidLife{}, liquidBaseline{};
 	FrogPost post{};
 	unsigned lethalSamples{};
+	Attitude attitude{};
+	bool alive{true};
 };
 static constexpr size_t MaxManagerSlots = 1024;
 static constexpr size_t RegistrySize = 1024;
@@ -166,7 +178,42 @@ static constexpr size_t RegistrySize = 1024;
 static constexpr unsigned SpawnLimit = 25;
 static std::array<SpawnRecord, SpawnLimit> spawned{};
 static size_t tracked{};
-static std::atomic<unsigned> trackedForMenu{};
+// One coherent snapshot for ImGui. Slot usage includes bodies waiting for
+// cleanup, while the three living counts exclude them.
+struct SpawnCounts
+{
+	uint8_t slots{}, hostile{}, friendly{}, passive{};
+};
+static_assert(SpawnLimit <= UINT8_MAX && std::atomic<SpawnCounts>::is_always_lock_free);
+static std::atomic<SpawnCounts> spawnCounts{};
+
+static void PublishSpawnCounts()
+{
+	SpawnCounts counts{static_cast<uint8_t>(tracked)};
+	for (size_t i = 0; i < tracked; ++i)
+	{
+		const auto& r = spawned[i];
+		if (r.retire || !r.alive) continue;
+		switch (r.attitude)
+		{
+		case Attitude::Hostile: ++counts.hostile; break;
+		case Attitude::Friendly: ++counts.friendly; break;
+		case Attitude::Passive: ++counts.passive; break;
+		}
+	}
+	spawnCounts.store(counts, std::memory_order_relaxed);
+}
+
+static unsigned TrackedCount() { return spawnCounts.load(std::memory_order_relaxed).slots; }
+
+struct NativeCounts
+{
+	uint16_t hostile{}, friendly{}, neutral{}, valid{};
+	int Total() const { return hostile + friendly + neutral; }
+};
+static_assert(std::atomic<NativeCounts>::is_always_lock_free);
+static std::atomic<NativeCounts> nativeCounts{};
+static void PublishNativeCounts();
 static std::atomic<unsigned> removedCount{};
 static std::atomic<unsigned> teleportedCount{}, teleportTotal{};
 using TeleportMotion = void(__fastcall*)(uintptr_t, const float*);
@@ -390,7 +437,7 @@ namespace Compatibility
 class HookGroup
 {
 	struct Entry { void* target; void* detour; void** original; };
-	std::array<Entry, 8> entries{};
+	std::array<Entry, 10> entries{};
 	size_t count{};
 public:
 	bool Add(void* target, void* detour, void** original)
@@ -955,7 +1002,7 @@ namespace Boss
 
 	static bool SkipRavenFragments(std::atomic<unsigned>& skipped, const char* kind)
 	{
-		const auto copies = trackedForMenu.load(std::memory_order_relaxed);
+		const auto copies = TrackedCount();
 		if (!copies || !ravenManagerSlot || !*ravenManagerSlot) return false;
 		char stage[9]{};
 		unsigned available{};
@@ -983,7 +1030,7 @@ namespace Boss
 				const unsigned count = skippedGravel.fetch_add(1, std::memory_order_relaxed) + 1;
 				if ((count & (count - 1)) == 0)
 					TrainerLog::Write("Vamp gravel skipped=%u freeBuffers=%u tracked=%u", count, available,
-						trackedForMenu.load(std::memory_order_relaxed));
+						TrackedCount());
 				return 0;
 			}
 		}
@@ -3027,7 +3074,6 @@ struct Capture
 {
 	uint32_t identity;
 	uintptr_t actor;
-	alignas(16) uint8_t payload[0x24];
 };
 static thread_local Capture* active{};
 
@@ -3040,13 +3086,7 @@ static bool __fastcall InitializeActor(uintptr_t actor, uint32_t model, uint32_t
 }
 
 using Lookup = void* (__fastcall*)(uint32_t, uint32_t, uint32_t);
-static Lookup originalLookup{};
-static void* __fastcall LookupRecord(uint32_t type, uint32_t stage, uint32_t identity)
-{
-	if (active && type == 0x0016B90D && identity == active->identity)
-		return active->payload;
-	return originalLookup(type, stage, identity);
-}
+static Lookup findStageRecord{};
 
 static bool Install(HookGroup& hooks)
 {
@@ -3087,9 +3127,9 @@ static bool Install(HookGroup& hooks)
 	if (!Data(managerSlot) || !Data(reinterpret_cast<uintptr_t>(downedManagerSlot)) ||
 		!Data(reinterpret_cast<uintptr_t>(historySlot)) || !Code(reinterpret_cast<uintptr_t>(releaseHistory))) return false;
 	auto target = reinterpret_cast<void*>(init);
+	findStageRecord = reinterpret_cast<Lookup>(lookup);
 	return hooks.Add(transform, &UpdateEquipmentTransform, reinterpret_cast<void**>(&originalEquipmentTransform)) &&
-		hooks.Add(target, &InitializeActor, reinterpret_cast<void**>(&originalInitialize)) &&
-		hooks.Add(lookup, &LookupRecord, reinterpret_cast<void**>(&originalLookup));
+		hooks.Add(target, &InitializeActor, reinterpret_cast<void**>(&originalInitialize));
 }
 
 static bool ControllerContainsActor(uintptr_t controller, uintptr_t actor)
@@ -3360,13 +3400,149 @@ static void DiscardSoldier(NpcProgramId program, uint32_t identity, uintptr_t ac
 	spawned[tracked - 1].retire = retirementPending = true;
 }
 
-static uintptr_t FindController(uintptr_t actor)
+static uintptr_t rebelVtable{};
+static uintptr_t squadVtable{};
+static const uintptr_t* currentSpawnSquad{};
+
+// GCL_SpawnEnemySquadActor -> GCL_CreateEnemySquad -> EnemyManager_RegisterSquad.
+// The last routine appends without a capacity check. Only enable expansion
+// when we can verify the registry, squad class and scoped spawn context.
+static bool ResolveSquadCreation()
 {
+	const auto wrapper = Signature("Squad.spawn", "48 89 5C 24 08 57 48 83 EC 20 48 BF 00 00 00 22 00 00 00 07 B9 A0 00 00 00 48 8B D7 E8");
+	const auto reg = Signature("Squad.register", "44 8B 59 20 45 33 C9 4C 8B 51 28 45 85 DB 7E 14 49 8B 02 39 50 18 74 0E 41 FF C1 49 83 C2 08 45 3B CB 7C EC 33 C0 48 63 50 24 48 8B 48 28 4C 89 04 D1 FF 40 24 49 89 40 20 B0 01 4C 89 05");
+	if (!wrapper || !reg) return false;
+	const auto call = Compatibility::LocalSignature("Squad.create", wrapper,
+		{0x48,0x8B,0xCB,0xE8,-1,-1,-1,-1,0x85,0xC0,0x78});
+	if (!call) return false;
+	const auto create = ReassembleRelativeTarget(call + 3, 1, 5);
+	if (!Compatibility::Code(create)) return false;
+	const auto ctor = Compatibility::LocalSignature("Squad.class", create,
+		{0x48,0x8D,5,-1,-1,-1,-1,0x48,0x89,7,0xEB,3,0x49,0x8B,0xFE,0x48,0x89,0xBE,0x90,0,0,0});
+	const auto add = Compatibility::LocalSignature("Squad.append", create,
+		{0x4C,0x8B,0x86,0x90,0,0,0,0x8B,0x52,0x18,0x48,0x8B,0xCD,0xE8});
+	if (!ctor || !add || ReassembleRelativeTarget(add + 13, 1, 5) != reg) return false;
+	const auto table = ReassembleRelativeTarget(ctor, 3, 7);
+	const auto context = ReassembleRelativeTarget(reg + 59, 3, 7);
+	if (!Compatibility::Data(table) || !Compatibility::Data(context) || context != managerSlot + 8) return false;
+	squadVtable = table;
+	currentSpawnSquad = reinterpret_cast<const uintptr_t*>(context);
+	return true;
+}
+
+// Keep the game's four members per squad. Additional squads are owned by
+// the stage and can be reused even after their last member was removed.
+struct SquadPlan
+{
+	uintptr_t existing{}, team{};
+	uint32_t id{}, faction{}, group{}, area{};
+	explicit operator bool() const { return existing || id; }
+
+	uintptr_t Acquire() const
+	{
+		if (existing) return ControllerHasFreeActorSlot(existing) ? existing : 0;
+		if (!id || !currentSpawnSquad || *currentSpawnSquad) return 0;
+		const auto count = reinterpret_cast<const uint32_t*>(team + 0x24);
+		const auto before = *count;
+		if (before >= *reinterpret_cast<const uint32_t*>(team + 0x20)) return 0;
+		// Squad only. Never replay the stage's member list, reinforcements
+		// or event callbacks. Register the requested soldier separately.
+		uint8_t script[]{
+			0x6D,0x2A,0xA7,0x92,0x65,9,6,0x79,0x69,7,0x0D,0,0,0,0,
+			0x58,'s',0xE5,0x30,0x3B,6,0,0,0,
+			0x5C,'b',0xEF,0xCA,0x9E,6,0,0,0,6,0,0,0,
+			0x55,'t',0x65,0xF2,0x3B,0xC9,0,0
+		};
+		static_assert(sizeof(script) == 45);
+		std::memcpy(script + 11, &id, 4);
+		std::memcpy(script + 21, &faction, 3);
+		std::memcpy(script + 30, &group, 3);
+		std::memcpy(script + 34, &area, 3);
+		const auto savedId = *Boss::currentIdentity, savedResult = *Boss::gclResult;
+		reinterpret_cast<RunGclScript>(runGclScriptAddress)(script, nullptr, 0);
+		*Boss::currentIdentity = savedId;
+		*Boss::gclResult = savedResult;
+		if (*count != before + 1 || *currentSpawnSquad) return 0;
+		const auto list = *reinterpret_cast<const uintptr_t* const*>(team + 0x28);
+		const auto squad = list[before];
+		if (!IsReadableRange(squad, 0xDC) || *reinterpret_cast<const uintptr_t*>(squad) != squadVtable ||
+			*reinterpret_cast<const uint32_t*>(squad + 0x18) != id ||
+			*reinterpret_cast<const uintptr_t*>(squad + 0x20) != team ||
+			*reinterpret_cast<const uint32_t*>(squad + 0x68) || !ControllerHasFreeActorSlot(squad)) return 0;
+		TrainerLog::Write("Created soldier squad %08X faction=%06X area=%06X", id, faction, area);
+		return squad;
+	}
+};
+
+static SquadPlan PlanSquad(uintptr_t table, uint32_t preferredArea = 0)
+{
+	if (!table) return {};
+	bool room = false;
+	uintptr_t donor = 0, available = 0;
+	for (const auto& slot : Actors())
+	{
+		const auto actor = slot.actor;
+		if (!actor) { room = true; continue; }
+		if (*reinterpret_cast<const uintptr_t*>(actor) != table ||
+			!HasVitals(actor, Layout::soldierStats, 0x31C)) continue;
+		const auto squad = *reinterpret_cast<const uintptr_t*>(actor + Layout::squad);
+		if (!ControllerContainsActor(squad, actor) || !*reinterpret_cast<const uintptr_t*>(squad + 0x20)) continue;
+		const bool matches = preferredArea && *reinterpret_cast<const uint32_t*>(squad + 0xD8) == preferredArea;
+		if (!donor || matches) donor = squad;
+		if ((!available || matches) && ControllerHasFreeActorSlot(squad)) available = squad;
+	}
+	if (!room || !donor) return {};
+	if (available) return {available};
+	if (!squadVtable || *reinterpret_cast<const uintptr_t*>(donor) != squadVtable) return {};
+	const auto team = *reinterpret_cast<const uintptr_t*>(donor + 0x20);
+	const auto manager = *reinterpret_cast<const uintptr_t*>(managerSlot);
+	if (!IsReadableRange(team, 0x30) || !IsReadableRange(manager, 0x17C)) return {};
+	const auto faction = *reinterpret_cast<const uint32_t*>(team + 0x18);
+	const auto mask = *reinterpret_cast<const uint32_t*>(team + 0x1C);
+	const auto teams = *reinterpret_cast<const uintptr_t* const*>(manager + 0x28);
+	const auto size = *reinterpret_cast<const uint32_t*>(manager + 0x20);
+	if (!faction || faction > 0xFFFFFF || !size || size > 4 ||
+		!IsReadableRange(reinterpret_cast<uintptr_t>(teams), size * sizeof(uintptr_t))) return {};
+	// The GCL constructor maps the faction to a mask, then indexes the team
+	// array. A missing faction would pass a null team to the registration call.
+	unsigned index = 0;
+	while (index < size && *reinterpret_cast<const uint32_t*>(manager + 0x15C + 8 * index) != faction) ++index;
+	if (index == size || index >= *reinterpret_cast<const uint32_t*>(manager + 0x1C) ||
+		teams[index] != team || mask != (1u << index)) return {};
+	const auto capacity = *reinterpret_cast<const uint32_t*>(team + 0x20);
+	const auto count = *reinterpret_cast<const uint32_t*>(team + 0x24);
+	const auto list = *reinterpret_cast<const uintptr_t* const*>(team + 0x28);
+	if (!capacity || capacity > 64 || count > capacity ||
+		!IsReadableRange(reinterpret_cast<uintptr_t>(list), capacity * sizeof(uintptr_t))) return {};
+	const uint32_t base = table == rebelVtable ? 0x01F4C100 : 0x01F4C200;
+	std::array<bool, (SpawnLimit + 3) / 4> used{};
+	for (unsigned i = 0; i < count; ++i)
+	{
+		const auto squad = list[i];
+		if (!IsReadableRange(squad, 0x70)) return {};
+		const auto key = *reinterpret_cast<const uint32_t*>(squad + 0x18) - base;
+		if (key >= used.size()) continue;
+		used[key] = true;
+		if (*reinterpret_cast<const uintptr_t*>(squad) == squadVtable &&
+			*reinterpret_cast<const uintptr_t*>(squad + 0x20) == team &&
+			!*reinterpret_cast<const uint32_t*>(squad + 0x68) && ControllerHasFreeActorSlot(squad)) return {squad};
+	}
+	const auto group = *reinterpret_cast<const uint32_t*>(donor + 0xD4);
+	const auto area = *reinterpret_cast<const uint32_t*>(donor + 0xD8);
+	if (count == capacity || !group || group > 0xFFFFFF || !area || area > 0xFFFFFF) return {};
+	for (unsigned k = 0; k < used.size(); ++k)
+		if (!used[k]) return {0, team, base + k, faction, group, area};
+	return {};
+}
+
+static uintptr_t FindController(uintptr_t table, uintptr_t actor = 0)
+{
+	if (!table) return 0;
 	for (const auto& slot : Actors())
 	{
 		const auto other = slot.actor;
 		if (!other || other == actor || !IsReadableCommittedAddress(other) ||
-			*reinterpret_cast<const uintptr_t*>(other) != *reinterpret_cast<const uintptr_t*>(actor))
+			*reinterpret_cast<const uintptr_t*>(other) != table)
 			continue;
 		const auto controller = *reinterpret_cast<const uintptr_t*>(other + Layout::squad);
 		if (ControllerContainsActor(controller, other) && ControllerHasFreeActorSlot(controller))
@@ -3375,13 +3551,57 @@ static uintptr_t FindController(uintptr_t actor)
 	return 0;
 }
 
+static bool StartSoldier(uintptr_t actor, const FrogPost& post);
+static bool localPostsReady{};
+static thread_local uintptr_t startingPmc{};
+// EnemyManager registers hit volumes inside the spawn command, before
+// Remember can store the completed actor and its generation.
+static thread_local uint32_t registeringFriendly{}, registeringHostile{};
+
+static uintptr_t RegisteredSoldier(uint32_t identity)
+{
+	for (const auto& slot : Actors())
+		if (slot.actor && *reinterpret_cast<const uint32_t*>(slot.actor + 0x18) == identity) return slot.actor;
+	return 0;
+}
+
+static bool HasSoldierSpace()
+{
+	return std::ranges::any_of(Actors(), [](const auto& slot) { return !slot.actor; });
+}
+
+// A restored soldier sets +45AC bit 28 and starts in state 6, bypassing
+// normal patrol selection. Never substitute a saved record for a fresh spawn.
+static bool FreshIdentity(uint32_t identity)
+{
+	const auto state = *reinterpret_cast<const uintptr_t*>(playerStateSlot);
+	if (!state || !IsReadableCommittedAddress(state + 0x2F)) return false;
+	if (RegisteredSoldier(identity)) return false;
+	return !findStageRecord(0x16B90D, *reinterpret_cast<const uint32_t*>(state + 0x2C), identity);
+}
+
 // The Cove Valley call supplies the model's local frame. Match the argument
 // template and validate both procedure IDs from the live call. A renumbered
 // call is safe only when both target procedures still have their known bodies.
-static const uint8_t* CoveValleyCall()
+static const uint8_t* CoveValleyCall(NpcProgramId program)
 {
 	StageScript script;
 	if (!script.Read()) return nullptr;
+	if (program == NpcProgramId::SouthAmericaRebel)
+	{
+		// Use one armed reinforcement with an empty event callback. The
+		// opening captives have their own rescue and equipment scripts.
+		const auto call = script.Find(0x46010E, 22, 42, [](const uint8_t* p) {
+			return p[0] == 0x7D && p[1] == 0x28 && Hash(p + 4, 33) == 0xA5DF81D4 &&
+				p[39] == 0xC3 && p[40] == 0xC2 && !p[41];
+		});
+		if (!call) return nullptr;
+		const auto spawn = script.Procedure(call[2] | call[3] << 8);
+		const auto callback = script.Procedure(call[37] | call[38] << 8);
+		return spawn.size() == 317 && Hash(spawn.data(), spawn.size()) == 0xEE696366 &&
+			callback.size() == 2 && callback[0] == 0x81 && !callback[1] ? call : nullptr;
+	}
+	if (program != NpcProgramId::SouthAmericaPMC) return nullptr;
 	const auto call = script.Find(0x46010E, 23, 46, [](const uint8_t* p) {
 		return p[0] == 0x7D && p[1] == 0x2C && Hash(p + 4, 37) == 0xC78F57F2 &&
 			p[43] == 0xC1 && p[44] == 0xC2 && !p[45];
@@ -3395,14 +3615,18 @@ static const uint8_t* CoveValleyCall()
 	return Hash(spawn.data(), spawn.size()) == 0x9004E5CB ? call : nullptr;
 }
 
-static NpcSpawnStatus Spawn(uint32_t actorIdentity, float spawnX, float spawnY, float spawnZ)
+static NpcSpawnStatus Spawn(NpcProgramId program, uint32_t actorIdentity, float spawnX, float spawnZ, uintptr_t motion, Attitude attitude)
 {
 	char stage[9]{};
 	if (!CurrentStage(stage) || std::strcmp(stage, "s02a10l")) return NpcSpawnStatus::WrongEncounter;
-	const auto call = CoveValleyCall();
-	if (!call) return NpcSpawnStatus::UnsupportedSpawnProfile;
+	const auto call = CoveValleyCall(program);
+	if (!call || !localPostsReady) return NpcSpawnStatus::UnsupportedSpawnProfile;
+	const bool rebel = program == NpcProgramId::SouthAmericaRebel;
+	if (!HasSoldierSpace()) return NpcSpawnStatus::RegistryFull;
+	Boss::Point spot{};
+	if (!Boss::NearbySpot(motion, spawnX, spawnZ, false, spot)) return NpcSpawnStatus::NoClearGround;
 	uint8_t create[47]{};
-	std::memcpy(create, call, sizeof(create)-1);
+	std::memcpy(create, call, call[1] + 2);
 	std::memcpy(create + 5, &actorIdentity, 4);
 	// Bind behavior, set up navigation, then arm it. GCL advances by each
 	// command's encoded length, so place the standalone terminator at the end.
@@ -3416,86 +3640,76 @@ static NpcSpawnStatus Spawn(uint32_t actorIdentity, float spawnX, float spawnY, 
 		0x59,'e',0x1F,0xA2,0x88,0x0D,0,0,0,0,0, 0
 	};
 	static_assert(sizeof(create) == 47 && sizeof(configure) == 31 + 46 + 21 + 1);
+	if (rebel)
+	{
+		constexpr uint32_t rebelBehavior = 0x10B663A9;
+		std::memcpy(configure + 26, &rebelBehavior, sizeof(rebelBehavior));
+	}
 	for (size_t offset : {0, 31, 31 + 46})
 		std::memcpy(configure + offset + 16, &actorIdentity, 4);
+	if (!FreshIdentity(actorIdentity)) return NpcSpawnStatus::IdentityInUse;
+	const auto rebelSquad = rebel ? PlanSquad(rebelVtable).Acquire() : 0;
+	if (rebel && !rebelSquad) return NpcSpawnStatus::RegistryFull;
 	Capture capture{actorIdentity};
-	// FUN_140B4BB90 (PMC vtable +0x368) obtains its activation payload through
-	// FUN_140BBB9D0(recordType, stageId, actorIdentity). Return a private payload
-	// only for this generated identity instead of rewriting a real Cove Valley
-	// record and synchronously waking that record's dormant owner.
-	const uintptr_t stageRoot = *reinterpret_cast<uintptr_t*>(playerStateSlot);
-	const uintptr_t templateRecord = stageRoot ? stageRoot + 0xBA4 : 0;
-	if (!stageRoot || !IsReadableCommittedAddress(templateRecord + 0x37) ||
-		*reinterpret_cast<const uint32_t*>(templateRecord) != 0x0016B90D)
-	{
-		return NpcSpawnStatus::UnsupportedSpawnProfile;
-	}
-	std::memcpy(capture.payload,
-		reinterpret_cast<const void*>(templateRecord + 0x14), sizeof(capture.payload));
-	*reinterpret_cast<float*>(capture.payload + 0x04) = spawnX;
-	*reinterpret_cast<float*>(capture.payload + 0x08) = spawnY;
-	*reinterpret_cast<float*>(capture.payload + 0x0C) = spawnZ;
-	// Activation state 5 is the stage "spawn dead" path: FUN_140B4BB90 calls
-	// FUN_140B851C0 (current HP = 0) and the PMC +0x258 corpse constructor.
-	// State 3 uses the common live transform/activation path without either death
-	// operation or state 6's additional 0x20000000 stage-entry presentation bit.
-	capture.payload[0x18] = 3;
-	capture.payload[0x19] = 2;
-	capture.payload[0x1A] = 1;
+	const auto savedId = *Boss::currentIdentity, savedResult = *Boss::gclResult;
 	const auto run = reinterpret_cast<RunGclScript>(runGclScriptAddress);
-	active = &capture;
+	active = rebel ? nullptr : &capture;
+	registeringFriendly = attitude == Attitude::Friendly ? actorIdentity : 0;
+	registeringHostile = rebel && attitude == Attitude::Hostile ? actorIdentity : 0;
 	run(create, nullptr, 0);
-	const auto actor = capture.actor;
-	if (actor) run(configure, nullptr, 0);
+	// SouthAmericaRebel_InitializeAndRegister (+8F24E0) adds the actor
+	// directly to EnemyManager, bypassing the PMC initialization hook.
+	// FreshIdentity excluded this ID immediately before running the call.
+	const auto actor = rebel ? RegisteredSoldier(actorIdentity) : capture.actor;
+	const bool valid = actor && (!rebel || *reinterpret_cast<const uintptr_t*>(actor) == rebelVtable);
+	if (valid) run(configure, nullptr, 0);
+	registeringFriendly = registeringHostile = 0;
 	active = nullptr;
-	if (!actor) return NpcSpawnStatus::ActorCaptureFailed;
+	*Boss::currentIdentity = savedId;
+	*Boss::gclResult = savedResult;
+	if (!valid) return NpcSpawnStatus::ActorCaptureFailed;
 	uintptr_t& navigationContext = *reinterpret_cast<uintptr_t*>(actor + Layout::navigation);
 	uintptr_t& controller = *reinterpret_cast<uintptr_t*>(actor + Layout::squad);
 	if (!ControllerContainsActor(controller, actor))
 	{
-		const auto sharedController = FindController(actor);
+		const auto sharedController = rebel && ControllerHasFreeActorSlot(rebelSquad) ? rebelSquad :
+			FindController(*reinterpret_cast<const uintptr_t*>(actor), actor);
 		if (sharedController != 0)
 		{
-			// FUN_140B1E240 registers the actor with the active controller. The broader
-			// FUN_140B526C0 world wrapper cannot be replayed here: it expects an entity
-			// handle established earlier in native construction and virtual-calls it.
+			// Register with an existing squad of the same soldier class.
 			using RegisterActorWithController = void(__fastcall*)(void* controller, void* actor);
 			auto registerActor = reinterpret_cast<RegisterActorWithController>(registerActorAddress);
 			registerActor(reinterpret_cast<void*>(sharedController), reinterpret_cast<void*>(actor));
 		}
 	}
 
-	if (navigationContext == 0 || controller == 0 || !ControllerContainsActor(controller, actor))
+	const auto combatContext = *reinterpret_cast<const uintptr_t*>(actor + Layout::soldierStats);
+	if (rebel) TrainerLog::Write("Rebel id=%08X registered=%d navigation=%d combat=%d",
+		actorIdentity, ControllerContainsActor(controller, actor), !!navigationContext, !!combatContext);
+	if (!navigationContext || !controller || !ControllerContainsActor(controller, actor) ||
+		!combatContext || !IsReadableCommittedAddress(combatContext + 0x358))
 	{
-		DiscardSoldier(NpcProgramId::SouthAmericaPMC, actorIdentity, actor);
+		DiscardSoldier(program, actorIdentity, actor);
 		return NpcSpawnStatus::ActorInitializationFailed;
 	}
 
-	Remember(NpcProgramId::SouthAmericaPMC, actorIdentity, actor);
-	float* actorPosition = reinterpret_cast<float*>(actor + 0x210);
-	actorPosition[0] = spawnX;
-	actorPosition[1] = spawnY;
-	actorPosition[2] = spawnZ;
-
-	// Restore all three vital systems through the game's native routine. Besides
-	// copying each maximum to its current value, FUN_140B84040 synchronizes the
-	// linked combat state/callbacks that raw field writes miss. AI wake-up is kept
-	// separate while its first-contact transition is traced dynamically.
-	const uintptr_t combatContext = *reinterpret_cast<const uintptr_t*>(actor + Layout::soldierStats);
-	if (!combatContext || !IsReadableCommittedAddress(combatContext + 0x358))
+	Remember(program, actorIdentity, actor);
+	auto& record = spawned[tracked - 1];
+	record.attitude = attitude;
+	// The native route may begin in an unloaded area. Bind its initial
+	// waypoint before the engine decides whether to activate this actor.
+	record.post.cursor = *reinterpret_cast<const uintptr_t*>(actor + 0x42D8) + 0x30;
+	record.post.home = record.post.turn = {spot.x, spot.y - 700.f, spot.z};
+	startingPmc = actor;
+	const bool started = StartSoldier(actor, record.post);
+	startingPmc = 0;
+	if (!started || !MoveActor(actor, spot))
 	{
+		--tracked;
+		DiscardSoldier(program, actorIdentity, actor);
 		return NpcSpawnStatus::ActorInitializationFailed;
 	}
-	using RestoreActorVitals = void(__fastcall*)(void* combatContext);
-	auto restoreActorVitals = reinterpret_cast<RestoreActorVitals>(restoreActorVitalsAddress);
-	restoreActorVitals(reinterpret_cast<void*>(combatContext));
-
-	// Do not replay the stage actor-presentation/behavior phases here. Dynamic
-	// testing proved that FUN_140B4A7F0/FUN_140B4AE40 require transient stage
-	// construction state that no longer exists after proc661 returns; calling
-	// them from this post-spawn path can dereference stale action data and crash.
-	// Perception activation is handled separately after its event-registration
-	// path has been recovered and validated.
+	reinterpret_cast<void(__fastcall*)(uintptr_t)>(restoreActorVitalsAddress)(combatContext);
 	return NpcSpawnStatus::Success;
 }
 
@@ -3520,10 +3734,13 @@ static constexpr FrogProfile frogStages[] = {
 static uintptr_t frogVtable{};
 using BeginPatrol = void(__fastcall*)(uintptr_t);
 static BeginPatrol beginPatrol{};
-// FROGs use the state machine at +E7D0, not the generic soldier action
-// layers at +38. Start their native patrol once, after squad registration.
-static bool StartFrog(uintptr_t actor, const FrogPost& post)
+// Both soldier profiles use the state machine at +E7D0. Verify the
+// specific actor's patrol method before starting it after registration.
+static bool StartSoldier(uintptr_t actor, const FrogPost& post)
 {
+	const auto table = *reinterpret_cast<const uintptr_t*>(actor);
+	if (!beginPatrol || !table || !IsReadableRange(table + 0x1C0, sizeof(uintptr_t)) ||
+		*reinterpret_cast<const BeginPatrol*>(table + 0x1C0) != beginPatrol) return false;
 	if (!(*reinterpret_cast<const uint32_t*>(actor + Layout::patrolFlags) & 0x10)) return false;
 	const auto machine = *reinterpret_cast<const uintptr_t*>(actor + 0xE7D0);
 	const auto route = *reinterpret_cast<const uintptr_t*>(actor + 0x42D8);
@@ -3532,16 +3749,16 @@ static bool StartFrog(uintptr_t actor, const FrogPost& post)
 		!*reinterpret_cast<const uintptr_t*>(machine + 0x20) ||
 		!route || !IsReadableCommittedAddress(route + 0x77) ||
 		!*reinterpret_cast<const uintptr_t*>(actor + 0x42B8)) return false;
-	if (!beginPatrol || *reinterpret_cast<const uintptr_t*>(actor) != frogVtable) return false;
 	beginPatrol(actor);
 	const auto state = *reinterpret_cast<const uint32_t*>(machine + 8);
 	const auto path = *reinterpret_cast<const uint32_t*>(route + 0x74);
-	TrainerLog::Write("FROG startup state=%u route=%06X", state, path);
+	TrainerLog::Write("Soldier startup id=%08X state=%u route=%06X",
+		*reinterpret_cast<const uint32_t*>(actor + 0x18), state, path);
 	// Soldier_SelectInitialState (+831A60) can enter alert states 3/4
 	// directly. There is no patrol waypoint until the squad stands down.
 	// Keep the local post for that transition, but reject a missing or
 	// unrelated route when the soldier actually starts on patrol.
-	return !post.path || post.applied || (!path && (state == 3 || state == 4));
+	return (!post.path && !startingPmc) || post.applied || (!path && (state == 3 || state == 4));
 }
 
 static const FrogProfile* FrogStage(const char* stage)
@@ -3589,28 +3806,6 @@ static bool FrogCommand(const FrogProfile& profile, uint8_t (&script)[256])
 	return true;
 }
 
-static uintptr_t FrogController(uint32_t preferredArea = 0)
-{
-	bool free = false;
-	uintptr_t controller = 0;
-	bool matched = false;
-	for (const auto& slot : Actors())
-	{
-		const auto actor = slot.actor;
-		if (!actor) { free = true; continue; }
-		if (matched || *reinterpret_cast<const uintptr_t*>(actor) != frogVtable ||
-			!HasVitals(actor, Layout::soldierStats, 0x31C)) continue;
-		const auto squad = *reinterpret_cast<const uintptr_t*>(actor + Layout::squad);
-		if (ControllerContainsActor(squad, actor) && ControllerHasFreeActorSlot(squad) &&
-			*reinterpret_cast<const uintptr_t*>(squad+0x20))
-		{
-			matched = !preferredArea || *reinterpret_cast<const uint32_t*>(squad + 0xD8) == preferredArea;
-			if (!controller || matched) controller = squad;
-		}
-	}
-	return free ? controller : 0;
-}
-
 // s01a40l stacks three combat floors above the street. Proc 741's
 // A3A553 / 2FA53B routes are the scripted rooftop entrance. These are
 // native patrol and alert paths chosen by the swept spawn floor instead.
@@ -3642,7 +3837,6 @@ static constexpr uint32_t ActTwoPatrol = 0x16B6AE, ActTwoGuard = 0x16BEAE;
 static constexpr uint32_t DeckGuard = 0x010A96;
 using SetWaypoint = void(__fastcall*)(uintptr_t, int);
 static SetWaypoint originalWaypoint{};
-static bool localPostsReady{};
 
 static bool NeedsDeckGuard()
 {
@@ -3706,21 +3900,23 @@ static void __fastcall SetLocalWaypoint(uintptr_t cursor, int index)
 	originalWaypoint(cursor, index);
 	if (!actorThread || !tracked) return;
 	const auto path = *reinterpret_cast<const uint32_t*>(cursor + 0x44);
-	if (path != ActTwoPatrol && path != ActTwoGuard && path != DeckGuard) return;
+	if (!path) return;
 	for (size_t k = 0; k < tracked; ++k)
 	{
 		auto& record = spawned[k];
 		auto& post = record.post;
-		if (post.cursor != cursor || post.path != path || record.retire ||
-			record.program != NpcProgramId::HavenTrooper) continue;
+		if (post.cursor != cursor || record.retire || !IsSoldier(record.program)) continue;
 		const auto actor = record.body;
+		const bool first = actor == startingPmc && !post.path;
+		if (!first && post.path != path) continue;
 		if (*reinterpret_cast<const uintptr_t*>(cursor - 0x28) != actor ||
-			*reinterpret_cast<const uintptr_t*>(actor) != frogVtable ||
+			*reinterpret_cast<const uintptr_t*>(actor) != record.vtable ||
 			*reinterpret_cast<const uint64_t*>(actor + 0x10) != record.handle ||
 			*reinterpret_cast<const uint32_t*>(actor + 0x18) != record.identity ||
 			*reinterpret_cast<const uintptr_t*>(actor + 0x42D8) + 0x30 != cursor) return;
 		// Keep only the guard's normal route on its first action. Combat
 		// and pursuit use their own state and remain under game control.
+		if (first) post.path = path;
 		if (path == DeckGuard && index != 0) originalWaypoint(cursor, 0);
 		PlaceWaypoint(post, index);
 		return;
@@ -3744,21 +3940,15 @@ static void MovePost(SpawnRecord& record, uintptr_t motion, const Boss::Point& s
 		PlaceWaypoint(post, *reinterpret_cast<const uint16_t*>(cursor + 0x30));
 }
 
-static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t motion)
+static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t motion, Attitude attitude)
 {
 	char stage[9]{};
 	const auto profile = CurrentStage(stage) ? FrogStage(stage) : nullptr;
 	uint8_t script[256]{};
 	if (!profile || !frogVtable || !FrogCommand(*profile, script)) return NpcSpawnStatus::UnsupportedSpawnProfile;
-	for (const auto& slot : Actors())
-		if (slot.actor && *reinterpret_cast<const uint32_t*>(slot.actor+0x18) == identity) return NpcSpawnStatus::IdentityInUse;
-	const auto state = *reinterpret_cast<const uintptr_t*>(playerStateSlot);
-	const auto stageId = *reinterpret_cast<const uint32_t*>(state+0x2C);
-	if (originalLookup(0x16B90D, stageId, identity)) return NpcSpawnStatus::IdentityInUse;
+	if (!FreshIdentity(identity)) return NpcSpawnStatus::IdentityInUse;
 	Boss::Point spot{};
 	if (!Boss::NearbySpot(motion, x, z, false, spot)) return NpcSpawnStatus::NoClearGround;
-	// No saved activation record for a fresh soldier. Simulating a restored
-	// encounter sets +45AC bit 28 and bypasses normal patrol selection.
 	auto local = *profile;
 	local.args[0] = identity;
 	const bool actTwo = !std::strcmp(stage, "s02a60l");
@@ -3777,7 +3967,7 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 		post.home = post.turn = DeckPost(spot);
 		local.args[7] = local.args[8] = local.args[10] = DeckGuard;
 	}
-	const auto squad = FrogController(path.area);
+	const auto squad = PlanSquad(frogVtable, path.area).Acquire();
 	if (!squad) return NpcSpawnStatus::RegistryFull;
 	if (path.area && !actTwo)
 	{
@@ -3786,7 +3976,9 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 	}
 	struct Frame { uint64_t count; uint64_t* args; } frame{12, local.args};
 	const auto savedId = *Boss::currentIdentity, savedResult = *Boss::gclResult;
+	registeringFriendly = attitude == Attitude::Friendly ? identity : 0;
 	reinterpret_cast<RunGclScript>(runGclScriptAddress)(script, &frame, 0);
+	registeringFriendly = 0;
 	*Boss::currentIdentity = savedId;
 	*Boss::gclResult = savedResult;
 	// FROGs register directly with EnemyManager, outside the named boss table.
@@ -3826,15 +4018,17 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 			DiscardSoldier(NpcProgramId::HavenTrooper, identity, actor);
 			return NpcSpawnStatus::ActorInitializationFailed;
 		}
-		// Own the copy before StartFrog can resolve its first waypoint.
+		// Own the copy before StartSoldier can resolve its first waypoint.
 		Remember(NpcProgramId::HavenTrooper,identity,actor);
+		spawned[tracked - 1].attitude = attitude;
 		auto& owned = spawned[tracked-1].post;
 		if (post.path)
 		{
 			post.cursor = *reinterpret_cast<const uintptr_t*>(actor + 0x42D8) + 0x30;
 			owned = post;
 		}
-		if (!StartFrog(actor, owned) || !MoveActor(actor,spot))
+		if (*reinterpret_cast<const uintptr_t*>(actor) != frogVtable ||
+			!StartSoldier(actor, owned) || !MoveActor(actor,spot))
 		{
 			--tracked;
 			DiscardSoldier(NpcProgramId::HavenTrooper, identity, actor);
@@ -3846,6 +4040,278 @@ static NpcSpawnStatus SpawnFrog(uint32_t identity, float x, float z, uintptr_t m
 	}
 	return NpcSpawnStatus::ActorCaptureFailed;
 }
+// Squad masks are shared by the entire map. Override only individual
+// contacts involving a copy, never the squad or the global hostility table.
+static bool attitudesReady{};
+using PlayerRelation = bool(__fastcall*)(uintptr_t, uintptr_t);
+using AddContact = uintptr_t(__fastcall*)(uintptr_t, uintptr_t, uintptr_t);
+using SelectContact = void(__fastcall*)(uintptr_t, uintptr_t);
+using ForcePlayer = void(__fastcall*)(uintptr_t);
+static PlayerRelation originalHostile{}, originalFriendly{}, originalNeutral{};
+static AddContact originalContact{};
+static SelectContact originalSelect{}, originalUpdate{};
+static ForcePlayer originalForce{};
+
+static const SpawnRecord* SoldierCopy(uintptr_t actor)
+{
+	if (!actorThread || !actor) return nullptr;
+	for (size_t i = 0; i < tracked; ++i)
+	{
+		const auto& r = spawned[i];
+		if (r.body == actor && IsSoldier(r.program) && !r.retire &&
+			*reinterpret_cast<const uintptr_t*>(actor) == r.vtable &&
+			*reinterpret_cast<const uint64_t*>(actor + 0x10) == r.handle &&
+			*reinterpret_cast<const uint32_t*>(actor + 0x18) == r.identity) return &r;
+	}
+	return nullptr;
+}
+
+static Attitude Disposition(uintptr_t actor)
+{
+	const auto copy = SoldierCopy(actor);
+	return copy ? copy->attitude : Attitude::Hostile;
+}
+
+// The same team getter also indexes route tables and squad orders. Override
+// only its calls that build damage masks, including later weapon changes.
+using TeamMask = uint32_t(__fastcall*)(uintptr_t);
+static TeamMask originalTeam{};
+static std::array<uintptr_t, 11> collisionReturns{};
+
+static uint32_t CollisionTeam(uintptr_t actor, uintptr_t caller, uint32_t team)
+{
+	// The first registration runs before Remember sets actorThread.
+	if (!actor || (!registeringFriendly && !registeringHostile && (!actorThread || !tracked)) ||
+		std::find(collisionReturns.begin(), collisionReturns.end(), caller) == collisionReturns.end())
+		return team;
+	const auto id = *reinterpret_cast<const uint32_t*>(actor + 0x18);
+	// Rebels already use side 2. Flipping their native mask would make
+	// Friendly rebels immune to enemy fire and able to hit their allies.
+	if (registeringFriendly && id == registeringFriendly) return 2;
+	if (registeringHostile && id == registeringHostile) return 1;
+	const auto copy = SoldierCopy(actor);
+	if (copy && copy->attitude == Attitude::Friendly) return 2;
+	if (copy && copy->program == NpcProgramId::SouthAmericaRebel && copy->attitude == Attitude::Hostile) return 1;
+	return team;
+}
+
+static uint32_t __fastcall SoldierTeam(uintptr_t actor)
+{
+	return CollisionTeam(actor, reinterpret_cast<uintptr_t>(_ReturnAddress()), originalTeam(actor));
+}
+
+static bool InstallCollisionTeams(HookGroup& hooks)
+{
+	const auto getter = Signature("Soldier.team", "48 8B 81 78 45 00 00 48 85 C0 74 04 8B 40 1C C3 B8 01 00 00 00 C3");
+	if (!getter) return false;
+	// Each site starts with the six-byte virtual call. Both registration
+	// calls must be in the same routine. All attack volume sites must use
+	// one converter. Projectiles pass the team to a separate factory.
+	const uintptr_t sites[]{
+		Signature("Soldier.bodyTeam", "FF 90 D0 04 00 00 BB FF FF FF FF 8B CB 85 C0 74 06 FF C1 D1 E8 75 FA FF C1 E8 ?? ?? ?? ?? 8B D0 48 8D 8F A8 08 00 00"),
+		Signature("Soldier.attackTeam", "FF 90 D0 04 00 00 85 C0 74 06 FF C3 D1 E8 75 FA 8D 4B 01 E8 ?? ?? ?? ?? 8B D0 48 8D 8F D8 08 00 00"),
+		Signature("Soldier.attackReset", "FF 90 D0 04 00 00 B9 FF FF FF FF 85 C0 74 08 66 90 FF C1 D1 E8 75 FA FF C1 E8 ?? ?? ?? ?? 8B D0 48 8D 8F D8 08 00 00"),
+		Signature("Soldier.attackInit", "FF 90 D0 04 00 00 85 C0 74 06 FF C6 D1 E8 75 FA 8D 4E 01 E8 ?? ?? ?? ?? 8B D0 48 8D 8F D8 08 00 00"),
+		Signature("Soldier.weaponTeam", "FF 90 D0 04 00 00 B9 FF FF FF FF 85 C0 74 0C 66 0F 1F 44 00 00 FF C1 D1 E8 75 FA FF C1 E8 ?? ?? ?? ?? 41 B8 10 A2 3B 00"),
+		Signature("Soldier.meleeTeam", "FF 90 D0 04 00 00 B9 FF FF FF FF 85 C0 74 06 FF C1 D1 E8 75 FA FF C1 E8 ?? ?? ?? ?? 41 B8 10 A2 3B 00"),
+		Signature("Soldier.closeTeam", "FF 90 D0 04 00 00 B9 FF FF FF FF 85 C0 74 07 90 FF C1 D1 E8 75 FA FF C1 E8 ?? ?? ?? ?? 41 B8 10 A2 3B 00"),
+		Signature("Soldier.resetTeamA", "FF 90 D0 04 00 00 B9 FF FF FF FF 85 C0 74 06 FF C1 D1 E8 75 FA FF C1 E8 ?? ?? ?? ?? 8B D0 48 8D 8B D8 08 00 00"),
+		Signature("Soldier.resetTeamB", "FF 90 D0 04 00 00 8D 4E FF 85 C0 74 0D 0F 1F 80 00 00 00 00 FF C1 D1 E8 75 FA FF C1 E8 ?? ?? ?? ?? 8B D0 48 8D"),
+		Signature("Soldier.resetTeamC", "FF 90 D0 04 00 00 8D 4D FF 85 C0 74 06 FF C1 D1 E8 75 FA FF C1 E8 ?? ?? ?? ?? 8B D0 48 8D 8B D8 08 00 00")
+	};
+	constexpr unsigned calls[]{25, 19, 25, 19, 29, 23, 24, 23, 28, 21};
+	static_assert(std::size(sites) == std::size(calls) && std::size(sites) + 1 == collisionReturns.size());
+	if (!Together(sites[0], sites[1])) return false;
+	uintptr_t attack{};
+	for (size_t i = 0; i < std::size(sites); ++i)
+	{
+		if (!sites[i]) return false;
+		const auto converter = ReassembleRelativeTarget(sites[i] + calls[i], 1, 5);
+		if (!Code(converter) || (i > 1 && converter != attack)) return false;
+		if (i == 1) attack = converter;
+		collisionReturns[i] = sites[i] + 6;
+	}
+	const auto projectile = Signature("Soldier.projectileTeam", "FF 90 D0 04 00 00 BA FF FF FF FF 85 C0 74 06 FF C2 D1 E8 75 FA 81 E7 FF 01 00 00 8D 42 01 F6 86 ?? ?? 00 00 20");
+	if (!projectile || *reinterpret_cast<const uint32_t*>(projectile + 32) != Layout::patrolFlags) return false;
+	collisionReturns.back() = projectile + 6;
+	return hooks.Add(reinterpret_cast<void*>(getter), &SoldierTeam, reinterpret_cast<void**>(&originalTeam));
+}
+
+static bool __fastcall HostileToPlayer(uintptr_t group, uintptr_t actor)
+{
+	const auto copy = SoldierCopy(actor);
+	if (copy && copy->program == NpcProgramId::SouthAmericaRebel) return copy->attitude == Attitude::Hostile;
+	return (!copy || copy->attitude == Attitude::Hostile) && originalHostile(group, actor);
+}
+
+static bool __fastcall FriendlyToPlayer(uintptr_t group, uintptr_t actor)
+{
+	const auto copy = SoldierCopy(actor);
+	if (copy && (copy->program == NpcProgramId::SouthAmericaRebel || copy->attitude != Attitude::Hostile))
+		return copy->attitude == Attitude::Friendly;
+	return originalFriendly(group, actor);
+}
+
+static bool __fastcall NeutralToPlayer(uintptr_t group, uintptr_t actor)
+{
+	const auto copy = SoldierCopy(actor);
+	if (copy && (copy->program == NpcProgramId::SouthAmericaRebel || copy->attitude != Attitude::Hostile))
+		return copy->attitude == Attitude::Passive;
+	return originalNeutral(group, actor);
+}
+
+// +809F60 creates a perception entry and caches its relationship at +40.
+// 0 is an unused entry, 1 an ally, 2 neutral and 3 a combat target.
+// Let the game handle registration, line of sight, and threat scoring.
+static void ClassifyContact(uintptr_t observer, uintptr_t other, uintptr_t entry)
+{
+	const auto a = SoldierCopy(observer), b = SoldierCopy(other);
+	if (!a && !b) return;
+	auto& relation = *reinterpret_cast<uint32_t*>(entry + 0x40);
+	if (!relation || *reinterpret_cast<const uint32_t*>(entry + 0x5C) != 1 ||
+		*reinterpret_cast<const uintptr_t*>(entry + 0x60) != other) return;
+	// Preserve normal hostility for unmodified PMCs and FROGs. For
+	// mixed encounters compare the selected sides, not the soldier models.
+	const auto overrides = [](const SpawnRecord* r) {
+		return r && (r->attitude != Attitude::Hostile || r->program == NpcProgramId::SouthAmericaRebel);
+	};
+	if (!overrides(a) && !overrides(b)) return;
+	const auto side = [](uintptr_t body, const SpawnRecord* copy) {
+		if (copy) return copy->attitude == Attitude::Passive ? 0u : copy->attitude == Attitude::Friendly ? 2u : 1u;
+		const auto group = *reinterpret_cast<const uintptr_t*>(body + Layout::navigation);
+		return group ? *reinterpret_cast<const uint32_t*>(group + 0x1C) : 0u;
+	};
+	const auto left = side(observer, a), right = side(other, b);
+	relation = (left == 1 && right == 2) || (left == 2 && right == 1) ? 3u : 1u;
+}
+
+static uintptr_t __fastcall SoldierContact(uintptr_t perception, uintptr_t observer, uintptr_t other)
+{
+	const auto entry = originalContact(perception, observer, other);
+	if (entry && actorThread && tracked) ClassifyContact(observer, other, entry);
+	return entry;
+}
+
+static bool CanTarget(Attitude mode, uintptr_t entry)
+{
+	if (!entry) return true;
+	if (mode == Attitude::Passive) return false;
+	const auto type = *reinterpret_cast<const uint32_t*>(entry + 0x5C);
+	if (mode == Attitude::Friendly) return type == 1 && *reinterpret_cast<const uint32_t*>(entry + 0x40) == 3;
+	return type != 1 || Disposition(*reinterpret_cast<const uintptr_t*>(entry + 0x60)) != Attitude::Passive;
+}
+
+static void __fastcall SelectSoldierContact(uintptr_t perception, uintptr_t entry)
+{
+	if (actorThread && tracked && entry)
+	{
+		const auto actor = *reinterpret_cast<const uintptr_t*>(perception - 0x28);
+		if (!CanTarget(Disposition(actor), entry)) return;
+	}
+	originalSelect(perception, entry);
+}
+
+static void __fastcall ForcePlayerTarget(uintptr_t ai)
+{
+	if (Disposition(*reinterpret_cast<const uintptr_t*>(ai + 8)) == Attitude::Hostile)
+		originalForce(ai);
+}
+
+// Both the normal tick and a forced perception refresh end at +82D670.
+// A hit or an alert can select Snake directly, bypassing +828A50.
+static void __fastcall UpdateSoldierContact(uintptr_t perception, uintptr_t actor)
+{
+	const auto copy = SoldierCopy(actor);
+	if (copy && (copy->attitude != Attitude::Hostile || copy->program == NpcProgramId::SouthAmericaRebel))
+	{
+		const auto mode = copy->attitude;
+		// Squad reports can populate the contact list without calling
+		// GetOrAddSoldierContact. Validate the actor and its serial before
+		// using a cached contact, which can outlive its target.
+		const auto soldiers = mode != Attitude::Passive ? Actors() : std::span<const ManagerEntry>{};
+		for (unsigned i = 0; i < 58; ++i)
+		{
+			const auto entry = perception + 0x50 + i * 0x1590;
+			auto& relation = *reinterpret_cast<uint32_t*>(entry + 0x40);
+			if (!relation) continue;
+			if (mode == Attitude::Passive || *reinterpret_cast<const uint32_t*>(entry + 0x5C) != 1)
+			{
+				if (mode != Attitude::Hostile) relation = 1;
+				continue;
+			}
+			const auto other = *reinterpret_cast<const uintptr_t*>(entry + 0x60);
+			if (other && std::ranges::any_of(soldiers, [other](const auto& slot) { return slot.actor == other; }) &&
+				*reinterpret_cast<const uint32_t*>(other + 0x1C) == *reinterpret_cast<const uint32_t*>(entry + 0x68))
+				ClassifyContact(actor, other, entry);
+			else relation = 1;
+		}
+		const auto selected = *reinterpret_cast<const uintptr_t*>(perception + 0x4E900);
+		if (!CanTarget(mode, selected) || (selected && mode == Attitude::Hostile &&
+			*reinterpret_cast<const uint32_t*>(selected + 0x5C) == 1 &&
+			*reinterpret_cast<const uint32_t*>(selected + 0x40) != 3)) originalSelect(perception, 0);
+	}
+	originalUpdate(perception, actor);
+}
+
+// The manager assigns footsteps to one listener. Skip allies here so
+// they cannot consume Snake's steps ahead of a nearby hostile soldier.
+using NoiseListener = bool(__fastcall*)(uintptr_t, const uint32_t*);
+static NoiseListener originalListener{};
+
+static bool __fastcall CanReceiveNoise(uintptr_t actor, const uint32_t* event)
+{
+	// Player footsteps use channel 1. Other soldiers also emit 0x15 on channel 4.
+	if (event && event[0] == 0x15 && event[1] == 1 && Disposition(actor) == Attitude::Friendly)
+		return false;
+	return originalListener(actor, event);
+}
+
+// Soldier_UpdateHearing checks noisy player equipment directly, before
+// polling world events. Let it fall through to those events for allies.
+using PlayerDistance = int(__fastcall*)(uintptr_t);
+static PlayerDistance originalDistance{};
+static uintptr_t equipmentHearingReturn{};
+
+static bool IgnoreEquipmentNoise(uintptr_t actor, uintptr_t caller)
+{
+	return caller == equipmentHearingReturn && Disposition(actor) == Attitude::Friendly;
+}
+
+static int __fastcall SoldierPlayerDistance(uintptr_t actor)
+{
+	if (IgnoreEquipmentNoise(actor, reinterpret_cast<uintptr_t>(_ReturnAddress()))) return INT_MAX;
+	return originalDistance(actor);
+}
+
+static bool InstallEquipmentHearing(HookGroup& hooks)
+{
+	const auto range = Signature("Soldier.equipmentRange", "8B 5D 38 48 8B CE 03 5D 30 E8 ?? ?? ?? ?? 3B C3 7F ?? 48 8B 1D ?? ?? ?? ?? 48 8B D6 48 8B CB E8 ?? ?? ?? ?? 84 C0");
+	const auto cue = Signature("Soldier.equipmentCue", "C7 87 D0 00 00 00 07 00 00 00 E8 ?? ?? ?? ?? 89 87 D8 00 00 00 8B 47 40 25 1F FF FF FF 83 C8 20 89 47 40");
+	if (!Together(range, cue)) return false;
+	const auto distance = ReassembleRelativeTarget(range + 9, 1, 5);
+	if (!distance || Compatibility::FunctionRoot(distance) != distance) return false;
+	equipmentHearingReturn = range + 14;
+	return hooks.Add(reinterpret_cast<void*>(distance), &SoldierPlayerDistance, reinterpret_cast<void**>(&originalDistance));
+}
+
+static bool InstallAttitudes(HookGroup& hooks)
+{
+	const auto add = [&](const char* name, const char* pattern, auto detour, auto& original) {
+		const auto address = Signature(name, pattern);
+		return address && hooks.Add(reinterpret_cast<void*>(address), reinterpret_cast<void*>(detour),
+			reinterpret_cast<void**>(&original));
+	};
+	return InstallCollisionTeams(hooks) && InstallEquipmentHearing(hooks) &&
+		add("Soldier.noiseListener", "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 ?? 48 85 D2 74 ?? 83 3A 06 75 ?? E8 ?? ?? ?? ?? 84 C0 75 ?? 8B 8B B4 45 00 00 8B C1 C1 E8 0E", CanReceiveNoise, originalListener) &&
+		add("Soldier.hostile", "48 89 5C 24 08 57 48 83 EC 20 48 8B DA 48 8B F9 48 85 D2 74 ?? 48 8B 82 D0 43 00 00 48 85 C0 78 55 48 0F BA E0 3A", HostileToPlayer, originalHostile) &&
+		add("Soldier.friendly", "48 89 5C 24 08 57 48 83 EC 20 48 8B DA 48 8B F9 48 85 D2 74 ?? 48 8B 82 D0 43 00 00 48 85 C0 78 48 48 0F BA E0 3A", FriendlyToPlayer, originalFriendly) &&
+		add("Soldier.neutral", "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 48 89 7C 24 20 41 56 48 83 EC 20 48 8B DA 48 8B F9 48 85 D2 74 ?? 48 8B 82 D0 43 00 00", NeutralToPlayer, originalNeutral) &&
+		add("Soldier.contact", "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 20 48 8B 1D ?? ?? ?? ?? 49 8B F8 48 8B F1 48 85 DB 0F 84 ?? ?? ?? ?? 48 8B 8A 78 45 00 00", SoldierContact, originalContact) &&
+		add("Soldier.select", "48 8B 81 00 E9 04 00 48 85 C0 74 0B 83 60 44 FB 48 8B 81 00 E9 04 00 48 3B C2 74 07 48 89 91 00 E9 04 00", SelectSoldierContact, originalSelect) &&
+		add("Soldier.forcePlayer", "48 89 5C 24 08 57 48 83 EC 20 48 8B F9 E8 ?? ?? ?? ?? 48 8B 57 08 48 8D 4F 30 44 8B C0 E8 ?? ?? ?? ?? 33 D2 48 8D 4F 30 E8 ?? ?? ?? ?? 48 8B 97 30 E9 04 00", ForcePlayerTarget, originalForce) &&
+		add("Soldier.updateContact", "48 89 5C 24 08 57 48 83 EC 20 48 8B B9 00 E9 04 00 48 8B D9 48 8B CA E8 ?? ?? ?? ?? 89 83 08 E9 04 00", UpdateSoldierContact, originalUpdate);
+}
+
 } // namespace Pmc
 
 static bool StillOwned(const SpawnRecord& record)
@@ -3862,7 +4328,7 @@ static bool StillOwned(const SpawnRecord& record)
 			Boss::FindActor(record.identity, program) != node || Boss::Body(node, record.identity, program) != body)
 			return false;
 	}
-	else if (record.program == NpcProgramId::SouthAmericaPMC || record.program == NpcProgramId::HavenTrooper)
+	else if (IsSoldier(record.program))
 	{
 		if (!pmcReady || !std::ranges::any_of(Pmc::Actors(),
 			[body](const auto& slot) { return slot.actor == body; })) return false;
@@ -4279,27 +4745,34 @@ static bool RemoveBossCopy(const SpawnRecord& record)
 	return true;
 }
 
-// Require sustained depletion of initialized life. A zero psyche alone
-// is sleep and must leave the soldier available for a teammate to revive.
-static bool FrogKilled(SpawnRecord& record)
+// Life and maximum life are adjacent. A zero maximum means the actor
+// isn't initialized yet. Sleeping soldiers still have life and can wake up.
+static const int* SoldierLife(uintptr_t actor)
 {
-	const auto slot = record.body + Layout::soldierStats;
-	if (Layout::soldierStats && IsReadableRange(slot, sizeof(uintptr_t)))
-	{
-		const auto stats = *reinterpret_cast<const uintptr_t*>(slot);
-		if (stats && IsReadableRange(stats + 0x314, 8) &&
-			*reinterpret_cast<const int*>(stats + 0x318) > 0 &&
-			*reinterpret_cast<const int*>(stats + 0x314) <= 0)
-			return ++record.lethalSamples >= 7; // six 250 ms intervals
-	}
+	const auto slot = actor + Layout::soldierStats;
+	if (!Layout::soldierStats || !IsReadableRange(slot, sizeof(uintptr_t))) return nullptr;
+	const auto stats = *reinterpret_cast<const uintptr_t*>(slot);
+	if (!stats || !IsReadableRange(stats + 0x314, 8)) return nullptr;
+	const auto life = reinterpret_cast<const int*>(stats + 0x314);
+	return life[1] > 0 ? life : nullptr;
+}
+
+static bool SampleSoldierLife(SpawnRecord& record)
+{
+	const auto life = SoldierLife(record.body);
+	record.alive = life && *life > 0;
+	// MaintainActors already verified ownership and soldier type. All
+	// soldiers need the same grace period for their death animation.
+	if (life && !record.alive)
+		return ++record.lethalSamples >= 7; // six 250 ms intervals
 	record.lethalSamples = 0;
 	return false;
 }
 
 static void MaintainActors(uintptr_t motion)
 {
-	// A late life/psyche write can bypass the hit hook. Recheck owned
-	// Beauties, Ravens and Vamps on the player thread without waiting for another hit.
+	// Sample life on the player thread. This also catches late boss
+	// life/psyche writes that bypassed a hit callback.
 	static ULONGLONG nextCheck{};
 	const auto now = GetTickCount64();
 	const bool sample = now >= nextCheck;
@@ -4315,16 +4788,16 @@ static void MaintainActors(uintptr_t motion)
 	for (size_t i = tracked; i > 0; --i)
 	{
 		auto& record = spawned[i - 1];
-		if (record.program == NpcProgramId::HavenTrooper || record.program == NpcProgramId::SouthAmericaPMC)
+		if (!record.retire && !sample) continue;
+		if (!StillOwned(record))
 		{
-			if (!record.retire && (!sample || record.program != NpcProgramId::HavenTrooper)) continue;
-			if (!StillOwned(record))
-			{
-				prune = true;
-				continue;
-			}
-			if (!record.retire && !FrogKilled(record)) continue;
-			if (!record.retire) TrainerLog::Write("Retiring killed FROG id=%08X", record.identity);
+			prune = true;
+			continue;
+		}
+		if (IsSoldier(record.program))
+		{
+			if (!record.retire && !SampleSoldierLife(record)) continue;
+			if (!record.retire) TrainerLog::Write("Retiring killed soldier id=%08X", record.identity);
 			record.retire = true;
 			if (!Pmc::DestroySoldier(record.body)) retirementPending = true;
 			else prune = true;
@@ -4335,10 +4808,10 @@ static void MaintainActors(uintptr_t motion)
 		const bool wolf = record.program == NpcProgramId::CryingWolfBeast;
 		const bool mantis = record.program == NpcProgramId::ScreamingMantisBeast;
 		const bool liquid = record.program == NpcProgramId::LiquidOcelot;
-		if (!IsBoss(record.program) || (!record.retire && record.program == NpcProgramId::LaughingOctopusBeast)) continue;
-		if (!StillOwned(record))
+		if (!record.retire && record.program == NpcProgramId::LaughingOctopusBeast)
 		{
-			prune = true;
+			// Octopus handles defeat in her hit callback. Only sample here.
+			record.alive = HasVitals(record.body, Layout::octopusStats, 0x31C);
 			continue;
 		}
 		if (liquid && !checkedLiquid)
@@ -4348,6 +4821,7 @@ static void MaintainActors(uintptr_t motion)
 			liquidActive = owner && *reinterpret_cast<const uint32_t*>(owner + 0x46D8) < 3;
 			checkedLiquid = true;
 		}
+		record.alive = false;
 		if (!record.retire && (!mantis || Boss::ActiveMantis()) && (!liquid || liquidActive))
 		{
 			const auto stats = *reinterpret_cast<const uintptr_t*>(record.body + (liquid ? Layout::liquidStats : mantis ? Layout::mantisStats : wolf ? Layout::wolfStats : vamp ? Layout::vampStats : raven ? Layout::ravenStats : Layout::beautyStats));
@@ -4359,6 +4833,7 @@ static void MaintainActors(uintptr_t motion)
 			};
 			if (!depleted(0x314) && !depleted(vamp ? 0x324 : 0x31C))
 			{
+				record.alive = !liquid || record.liquidLife > 0;
 				if (vamp && original) RecoverVamp(record, motion);
 				continue;
 			}
@@ -4372,10 +4847,10 @@ static void MaintainActors(uintptr_t motion)
 		}
 		prune = true;
 	}
-	if (!prune) return;
 	const auto before = tracked;
-	PruneRecords();
-	trackedForMenu.store(static_cast<unsigned>(tracked), std::memory_order_relaxed);
+	if (prune) PruneRecords();
+	if (before) PublishSpawnCounts();
+	if (sample) PublishNativeCounts();
 	if (status.load() == NpcSpawnStatus::DeletePending && before != tracked)
 	{
 		removedCount.fetch_add(static_cast<unsigned>(before - tracked));
@@ -4390,7 +4865,7 @@ static void MaintainActors(uintptr_t motion)
 
 // All trainer-owned profiles participate automatically. A unique stage boss
 // needs an explicit encounter and phase check. Never add it to spawned[].
-static uintptr_t TeleportOriginal(const char* stage)
+static uintptr_t ActiveOriginalBoss(const char* stage)
 {
 	if (Compatibility::coreIssue) return 0;
 	if (!std::memcmp(stage, "s05a50l", 8)) return Boss::ActiveLiquid();
@@ -4429,11 +4904,73 @@ static uintptr_t TeleportOriginal(const char* stage)
 	return HasVitals(body, Layout::octopusStats, 0x31C) ? body : 0;
 }
 
+// Soldier_GetPlayerDisposition uses the game's current alliance with Snake.
+// Native neutral actors need not behave like the trainer's Passive copies.
+using PlayerDisposition = int(__fastcall*)(uintptr_t);
+static PlayerDisposition playerDisposition{};
+
+static bool ResolvePlayerDisposition()
+{
+	const auto fn = Signature("Soldier.playerDisposition", "48 89 5C 24 08 57 48 83 EC 20 48 8B D9 BF 01 00 00 00 48 8B 89 ?? ?? 00 00 48 85 C9 74 ?? 48 8B D3 E8 ?? ?? ?? ?? 84 C0 75 ?? 48 8B 8B ?? ?? 00 00 48 85 C9 74 ?? 48 8B D3 E8 ?? ?? ?? ?? 33 C9 84 C0 0F 45 F9");
+	uint32_t first{}, second{};
+	if (!fn || !Field(fn, 21, first, 0x4400, 0x4700) || !Field(fn, 45, second, 0x4400, 0x4700) ||
+		first != Layout::navigation || second != first || !Code(ReassembleRelativeTarget(fn + 33, 1, 5)) ||
+		!Code(ReassembleRelativeTarget(fn + 57, 1, 5))) return false;
+	playerDisposition = reinterpret_cast<PlayerDisposition>(fn);
+	return true;
+}
+
+static NativeCounts CountNativeActors(std::span<const Pmc::ManagerEntry> roster, uintptr_t original)
+{
+	NativeCounts counts{};
+	// Bosses have a separate registry. Count the active original once,
+	// even when an encounter also lists it in the soldier manager.
+	if (original) ++counts.hostile;
+	for (size_t i = 0; i < roster.size(); ++i)
+	{
+		const auto actor = roster[i].actor;
+		if (!actor || actor == original || !IsReadableRange(actor, Layout::navigation + sizeof(uintptr_t)) ||
+			!Data(*reinterpret_cast<const uintptr_t*>(actor))) continue;
+		const auto sameActor = [actor](const auto& slot) { return slot.actor == actor; };
+		if (std::ranges::any_of(roster.first(i), sameActor)) continue;
+		// Include retiring copies in the exclusion until their slot is released.
+		const auto handle = *reinterpret_cast<const uint64_t*>(actor + 0x10);
+		if (std::any_of(spawned.begin(), spawned.begin() + tracked, [=](const SpawnRecord& r) {
+			return r.body == actor && r.handle == handle;
+		})) continue;
+		const auto life = SoldierLife(actor);
+		if (!life || *life <= 0) continue;
+		switch (playerDisposition(actor))
+		{
+		case 0: ++counts.friendly; break;
+		case 1: ++counts.neutral; break;
+		case 2: ++counts.hostile; break;
+		default: return {};
+		}
+	}
+	counts.valid = 1;
+	return counts;
+}
+
+static void PublishNativeCounts()
+{
+	if (!playerDisposition) return;
+	NativeCounts next{};
+	char stage[9]{};
+	__try
+	{
+		if (CurrentStage(stage) && stage[0] == 's')
+			next = CountNativeActors(Pmc::Actors(), ActiveOriginalBoss(stage));
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) { next = {}; }
+	nativeCounts.store(next, std::memory_order_relaxed);
+}
+
 static NpcSpawnStatus TeleportToPlayer(uintptr_t motion)
 {
 	const auto state = playerStateSlot ? *reinterpret_cast<const uintptr_t*>(playerStateSlot) : 0;
 	if (!state || !IsReadableCommittedAddress(state + 0x3B)) return NpcSpawnStatus::PlayerUnavailable;
-	const auto original = TeleportOriginal(reinterpret_cast<const char*>(state + 0x34));
+	const auto original = ActiveOriginalBoss(reinterpret_cast<const char*>(state + 0x34));
 	const size_t total = tracked + (original ? 1 : 0);
 	teleportedCount.store(0);
 	teleportTotal.store(static_cast<unsigned>(total));
@@ -4508,7 +5045,7 @@ static NpcSpawnStatus DeleteSpawned()
 			// The game unlinks the node and its children, then runs cleanup.
 			if (!RemoveBossCopy(record)) blocked = true;
 		}
-		else if (record.program == NpcProgramId::SouthAmericaPMC || record.program == NpcProgramId::HavenTrooper)
+		else if (IsSoldier(record.program))
 		{
 			if (!Pmc::DestroySoldier(record.body))
 				record.retire = retirementPending = true;
@@ -4525,17 +5062,33 @@ static NpcSpawnStatus DeleteSpawned()
 // requirements are registered below and its native command validates.
 static const char* ScriptIssue(NpcProgramId program, const char* stage);
 
-static bool InstallPatrol()
+static bool InstallSoldierPatrol()
+{
+	const auto begin = Signature("Soldier.patrol", "40 57 48 83 EC 20 48 8B 01 48 8B F9 FF 90 48 02 00 00 48 8B 07 48 8B CF FF 90 B8 01 00 00 F6 87 ?? ?? 00 00 10 48 8B CF 74 ?? 48 8B 07");
+	if (!Field(begin, 32, Layout::patrolFlags, 0xB000, 0xC000, 4)) return false;
+	Pmc::beginPatrol = reinterpret_cast<Pmc::BeginPatrol>(begin);
+	return true;
+}
+
+static bool ResolveRebelPatrol()
+{
+	const auto ctor = Signature("Rebel.constructor", "48 8B CB 48 89 BB D8 E7 00 00 E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ?? 48 89 03 45 8B CE 44 8B C5 41 8B D7 48 8B CB E8 ?? ?? ?? ?? 84 C0");
+	if (!ctor) return false;
+	const auto table = ReassembleRelativeTarget(ctor + 15, 3, 7);
+	if (!Data(table, 0x4D8) || *reinterpret_cast<const Pmc::BeginPatrol*>(table + 0x1C0) != Pmc::beginPatrol)
+		return false;
+	Pmc::rebelVtable = table;
+	return true;
+}
+
+static bool InstallFrogPatrol()
 {
 	const auto ctor = Signature("FROG.constructor", "48 8D 05 ?? ?? ?? ?? 48 89 03 48 8D 8B 80 E9 00 00 48 89 BB 30 E8 00 00 89 BB 38 E8 00 00");
-	const auto begin = Signature("FROG.patrol", "40 57 48 83 EC 20 48 8B 01 48 8B F9 FF 90 48 02 00 00 48 8B 07 48 8B CF FF 90 B8 01 00 00 F6 87 ?? ?? 00 00 10 48 8B CF 74 ?? 48 8B 07");
-	if (!ctor || !Field(begin, 32, Layout::patrolFlags, 0xB000, 0xC000, 4)) return false;
+	if (!ctor) return false;
 	const auto table = ReassembleRelativeTarget(ctor, 3, 7);
 	if (!Data(table, 0x200)) return false;
-	const auto slots = reinterpret_cast<const uintptr_t*>(table);
-	if (std::count(slots, slots + 0x200 / sizeof(uintptr_t), begin) != 1) return false;
+	if (*reinterpret_cast<const Pmc::BeginPatrol*>(table + 0x1C0) != Pmc::beginPatrol) return false;
 	Pmc::frogVtable = table;
-	Pmc::beginPatrol = reinterpret_cast<Pmc::BeginPatrol>(begin);
 	return true;
 }
 
@@ -4621,13 +5174,18 @@ bool Install(uintptr_t stateSlot)
 		restoreActorVitalsAddress = Signature("Soldier.vitals", restoreActorVitalsSig);
 		return registerActorAddress && restoreActorVitalsAddress && Pmc::Install(hooks);
 	});
-	pmcReady = !soldiers;
-	const auto frog = soldiers ? soldiers : gcl ? gcl : teleport ? teleport : test("FROG patrol", InstallPatrol);
-	Pmc::localPostsReady = !frog && !test("FROG local patrols", [](HookGroup& hooks) {
+	const auto patrol = soldiers ? soldiers : gcl ? gcl : teleport ? teleport : test("Soldier patrol", InstallSoldierPatrol);
+	pmcReady = !patrol;
+	const auto frog = patrol ? patrol : test("FROG patrol", InstallFrogPatrol);
+	if (!patrol) test("Additional squads", Pmc::ResolveSquadCreation);
+	Pmc::localPostsReady = !patrol && !test("Soldier local patrols", [](HookGroup& hooks) {
 		const auto waypoint = Signature("FROG.waypoint", "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F9 8B F2 48 8B 49 50 E8 ?? ?? ?? ?? 48 8B D0 48 8B CF 48 8B D8 E8 ?? ?? ?? ?? 48 8D 4F 10");
 		return waypoint && hooks.Add(reinterpret_cast<void*>(waypoint), &Pmc::SetLocalWaypoint,
 			reinterpret_cast<void**>(&Pmc::originalWaypoint));
 	});
+	Pmc::attitudesReady = !patrol && !test("Soldier attitudes", Pmc::InstallAttitudes);
+	const auto rebel = patrol ? patrol : test("Rebel patrol", ResolveRebelPatrol);
+	if (!soldiers) test("Native NPC counter", ResolvePlayerDisposition);
 	bool any = false;
 	for (size_t i = 0; i < IM_ARRAYSIZE(g_NpcDefinitions); ++i)
 	{
@@ -4637,7 +5195,8 @@ bool Install(uintptr_t stateSlot)
 		if (!npc.hasSpawnProfile) continue;
 		switch (npc.programId)
 		{
-		case Id::SouthAmericaPMC: issue = soldiers; break;
+		case Id::SouthAmericaPMC: issue = patrol; break;
+		case Id::SouthAmericaRebel: issue = rebel; break;
 		case Id::HavenTrooper: issue = frog; break;
 		case Id::LaughingOctopusBeast: issue = octopus; break;
 		case Id::Vamp: issue = vamp; break;
@@ -4655,6 +5214,8 @@ bool Install(uintptr_t stateSlot)
 		any |= !issue;
 	}
 	coreIssue = nullptr;
+	// Seed the first preview even if the trainer is loaded while paused.
+	PublishNativeCounts();
 	return any;
 }
 
@@ -4687,6 +5248,8 @@ static NpcSpawnStatus Dispatch(uintptr_t motion, const Request& request)
 	if (request.program == NpcProgramId::TeleportToPlayer) return TeleportToPlayer(motion);
 	if (request.program == NpcProgramId::RecoverDuel) return RecoverDuel(motion);
 	if (Compatibility::Issue(request.program)) return NpcSpawnStatus::UnsupportedSpawnProfile;
+	if (request.attitude != Attitude::Hostile && (!IsSoldier(request.program) || !Pmc::attitudesReady))
+		return NpcSpawnStatus::UnsupportedSpawnProfile;
 	char stage[9]{};
 	if (!CurrentStage(stage)) return NpcSpawnStatus::WrongEncounter;
 	if (const auto error = ScriptIssue(request.program, stage))
@@ -4710,11 +5273,11 @@ static NpcSpawnStatus Dispatch(uintptr_t motion, const Request& request)
 		return Boss::Spawn(request.program, request.program == NpcProgramId::ScreamingMantisBeast ? 0x01000000u | id : id, x, y, z, motion);
 	if (request.program == NpcProgramId::HavenTrooper && Pmc::frogVtable)
 	{
-		if (tracked >= SpawnLimit-1 && TeleportOriginal(stage)) return NpcSpawnStatus::SpawnLimitReached;
-		return Pmc::SpawnFrog(0x01000000u | id, x, z, motion);
+		if (tracked >= SpawnLimit-1 && ActiveOriginalBoss(stage)) return NpcSpawnStatus::SpawnLimitReached;
+		return Pmc::SpawnFrog(0x01000000u | id, x, z, motion, request.attitude);
 	}
-	if (request.program == NpcProgramId::SouthAmericaPMC && pmcReady)
-		return Pmc::Spawn(0x01000000u | id, x, y, z);
+	if (IsSoldier(request.program) && pmcReady)
+		return Pmc::Spawn(request.program, 0x01000000u | id, x, z, motion, request.attitude);
 	return NpcSpawnStatus::UnsupportedSpawnProfile;
 }
 
@@ -4732,25 +5295,15 @@ void ProcessQueue(uintptr_t motion)
 	// It must not depend on Remember() having registered a copy this session.
 	if (Boss::endingRequest.owner) Boss::CompleteEndingMotion(Boss::ActiveLiquid());
 	if (Pmc::detachedCount) Pmc::RetireDetachedItems();
-	if (retirementPending || tracked || Boss::vampReady) MaintainActors(motion);
-	if (current != NpcSpawnStatus::Queued)
-	{
-		// At capacity the button is disabled. Reclaim slots after deaths or
-		// delayed deletion without scanning the actor tables every frame.
-		if (tracked < TrainerLimit(NpcProgramId::LaughingOctopusBeast)) return;
-		static ULONGLONG nextCheck{};
-		const auto now = GetTickCount64();
-		if (now < nextCheck) return;
-		nextCheck = now + 1000;
-		PruneRecords();
-		trackedForMenu.store(static_cast<unsigned>(tracked), std::memory_order_relaxed);
-		return;
-	}
+	MaintainActors(motion);
+	// MaintainActors now validates every owned profile even below capacity.
+	if (current != NpcSpawnStatus::Queued) return;
 	auto expected = NpcSpawnStatus::Queued;
 	if (!status.compare_exchange_strong(expected, NpcSpawnStatus::Running)) return;
 	const auto result = Dispatch(motion, pending);
-	trackedForMenu.store(static_cast<unsigned>(tracked), std::memory_order_relaxed);
-	TrainerLog::Write("Spawn program=%06X result=%u", static_cast<unsigned>(pending.program), static_cast<unsigned>(result));
+	PublishSpawnCounts();
+	TrainerLog::Write("Spawn program=%06X result=%u attitude=%u", static_cast<unsigned>(pending.program),
+		static_cast<unsigned>(result), static_cast<unsigned>(pending.attitude));
 	status.store(result, std::memory_order_release);
 }
 
@@ -4780,10 +5333,13 @@ static const char* ScriptIssue(NpcProgramId program, const char* stage)
 		uint8_t script[256]{};
 		return Pmc::FrogCommand(*profile, script) ? nullptr : "FROG spawn command missing, changed or ambiguous.";
 	}
-	if (program == NpcProgramId::SouthAmericaPMC)
+	if (program == NpcProgramId::SouthAmericaPMC || program == NpcProgramId::SouthAmericaRebel)
 	{
 		if (std::strcmp(stage, "s02a10l")) return "Requires Cove Valley.";
-		return Pmc::CoveValleyCall() ? nullptr : "PMC call or procedure missing, changed or ambiguous.";
+		if (!Pmc::localPostsReady) return "Local patrols unavailable for this game build.";
+		if (program == NpcProgramId::SouthAmericaRebel && !Pmc::attitudesReady)
+			return "Rebel targeting unavailable for this game build.";
+		return Pmc::CoveValleyCall(program) ? nullptr : "Soldier call or procedure missing, changed or ambiguous.";
 	}
 	BossCommands commands{};
 	return ResolveBossCommands(program, commands);
@@ -4803,13 +5359,18 @@ static const char* Unavailable(const NpcDefinition& npc, const char* stage)
 		{
 			if (!Pmc::frogVtable) return "FROG hooks unavailable.";
 			if (const auto issue = ScriptIssue(npc.programId, stage)) return issue;
-			if (!Pmc::FrogController()) return "Requires a live FROG squad with a free slot.";
+			if (!Pmc::PlanSquad(Pmc::frogVtable)) return "Requires an active FROG squad and room on the stage.";
 			return nullptr;
 		}
+		case NpcProgramId::SouthAmericaRebel:
 		case NpcProgramId::SouthAmericaPMC:
 		{
-			if (!pmcReady) return "PMC hooks unavailable.";
-			return ScriptIssue(npc.programId, stage);
+			if (!pmcReady) return "Soldier hooks unavailable.";
+			if (const auto issue = ScriptIssue(npc.programId, stage)) return issue;
+			if (!Pmc::HasSoldierSpace()) return "All soldier slots on this stage are occupied.";
+			if (npc.programId == NpcProgramId::SouthAmericaRebel && !Pmc::PlanSquad(Pmc::rebelVtable))
+				return "Requires an active Rebel squad and room on the stage.";
+			return nullptr;
 		}
 		case NpcProgramId::ScreamingMantisBeast:
 			return !std::strcmp(stage,"s05a20l") && Boss::ActiveMantis() ? nullptr : "Requires the Screaming Mantis Beast fight.";
@@ -4901,7 +5462,7 @@ static const MenuPreview* PreviewForStage(const char* stage)
 		previewState.store(state, std::memory_order_release);
 	}
 	const auto now = GetTickCount64();
-	const auto count = trackedForMenu.load(std::memory_order_relaxed);
+	const auto count = TrackedCount();
 	const bool matches = initialized && !std::strcmp(cached.stage, stage);
 	if (state == PreviewState::Idle && (!matches || now >= nextRefresh || count != lastCount))
 	{
@@ -4953,6 +5514,27 @@ void DrawTab(float scale)
 	if (stage[0]=='s' && stage[1]=='0' && stage[2]>='1' && stage[2]<='5')
 		ImGui::Text("Act %c   |   %s", stage[2], stage);
 	else ImGui::Text("Current stage: %s", *stage ? stage : "Loading...");
+	const auto counts = spawnCounts.load(std::memory_order_relaxed);
+	const auto native = nativeCounts.load(std::memory_order_relaxed);
+	const int spawnedAlive = counts.hostile + counts.friendly + counts.passive;
+	ImGui::SameLine(0.f, ImGui::GetFontSize());
+	if (native.valid)
+	{
+		ImGui::Text("Total alive  %d", native.Total() + spawnedAlive);
+		ImGui::TextWrapped("Native NPCs alive  %d   |   Hostile  %d   |   Friendly  %d   |   Neutral  %d",
+			native.Total(), native.hostile, native.friendly, native.neutral);
+		if (ImGui::IsItemHovered())
+			ImGui::SetTooltip("Living soldiers loaded by the stage and the active original boss, including those off screen.");
+	}
+	else
+	{
+		ImGui::TextDisabled("Total alive  --");
+		ImGui::TextDisabled("Native NPCs alive  --");
+	}
+	ImGui::TextWrapped("Spawned NPCs alive  %d   |   Hostile  %d   |   Friendly  %d   |   Passive  %d",
+		spawnedAlive, counts.hostile, counts.friendly, counts.passive);
+	if (ImGui::IsItemHovered())
+		ImGui::SetTooltip("Only counts NPCs you spawned. Sleeping soldiers are alive. Boss copies count as hostile.");
 	auto current = status.load(std::memory_order_acquire);
 	if (current == NpcSpawnStatus::Queued && GetTickCount64() > pending.deadline &&
 		status.compare_exchange_strong(current, NpcSpawnStatus::Expired))
@@ -4991,23 +5573,40 @@ void DrawTab(float scale)
 	const bool wolf = npc.programId == NpcProgramId::CryingWolfBeast;
 	const bool frog = npc.programId == NpcProgramId::HavenTrooper;
 	const bool correctStage = !reasons[selected];
-	const bool atLimit = trackedForMenu.load(std::memory_order_relaxed) >= SpawnLimit - (boss || hasBoss ? 1u : 0u);
+	const bool atLimit = counts.slots >= SpawnLimit - (boss || hasBoss ? 1u : 0u);
 	if (boss || hasBoss) ImGui::Text("Limit: %u including the original boss", SpawnLimit);
 	else ImGui::Text("Shared spawn limit: %u NPCs", SpawnLimit);
 	ImGui::SetNextItemWidth(300 * scale);
 	const float minimum = raven ? 3600.f : wolf ? 3000.f : npc.programId == NpcProgramId::ScreamingMantisBeast ? 2200.f :
-		frog ? 1200.f : liquid ? 1400.f : vamp ? 1100.f : 300.f;
+		IsSoldier(npc.programId) ? 1200.f : liquid ? 1400.f : vamp ? 1100.f : 300.f;
 	if (distance < minimum) distance = minimum;
 	ImGui::SliderFloat("Spawn Distance", &distance, minimum, 5000.f, "%.0f", ImGuiSliderFlags_AlwaysClamp);
+	static Attitude enemyAttitude = Attitude::Hostile, rebelAttitude = Attitude::Friendly;
+	auto& attitude = npc.programId == NpcProgramId::SouthAmericaRebel ? rebelAttitude : enemyAttitude;
+	const bool canChoose = IsSoldier(npc.programId) && Pmc::attitudesReady;
+	const auto option = [&](Attitude value, const char* label, const char* hint) {
+		if (ImGui::RadioButton(label, (canChoose ? attitude : Attitude::Hostile) == value))
+			attitude = value;
+		if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+			ImGui::SetTooltip("%s", canChoose ? hint : boss ? "Boss fights use scripted targeting." :
+				"Soldier targeting is unavailable for this game build.");
+	};
+	ImGui::BeginDisabled(!canChoose);
+	option(Attitude::Hostile, "Hostile", "Uses normal enemy behavior.");
+	ImGui::SameLine();
+	option(Attitude::Friendly, "Friendly", "Helps Snake fight enemy soldiers.");
+	ImGui::SameLine();
+	option(Attitude::Passive, "Passive", "Can move and take damage without fighting back.");
+	ImGui::EndDisabled();
 	ImGui::BeginDisabled(!correctStage || atLimit);
 	if (ImGui::Button("Spawn NPC"))
 	{
-		pending = {npc.programId, distance, GetTickCount64() + 30000};
+		pending = {npc.programId, distance, GetTickCount64() + 30000, canChoose ? attitude : Attitude::Hostile};
 		status.store(NpcSpawnStatus::Queued, std::memory_order_release);
 	}
 	ImGui::EndDisabled();
 	ImGui::SameLine();
-	ImGui::BeginDisabled(current == NpcSpawnStatus::DeletePending || !trackedForMenu.load());
+	ImGui::BeginDisabled(current == NpcSpawnStatus::DeletePending || !counts.slots);
 	if (ImGui::Button("Delete Spawned NPCs"))
 	{
 		pending = {NpcProgramId::DeleteSpawned, 0.f, GetTickCount64() + 30000};
@@ -5016,7 +5615,7 @@ void DrawTab(float scale)
 	ImGui::EndDisabled();
 	if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
 		ImGui::SetTooltip("Removes only NPCs and bosses spawned by this trainer session. Leaves original stage actors alone.");
-	ImGui::BeginDisabled(!teleportMotion || (!trackedForMenu.load() && !hasBoss));
+	ImGui::BeginDisabled(!teleportMotion || (!counts.slots && !hasBoss));
 	if (ImGui::Button("Teleport NPCs to Player"))
 	{
 		pending = {NpcProgramId::TeleportToPlayer, 0.f, GetTickCount64() + 30000};
@@ -5072,10 +5671,12 @@ void DrawTab(float scale)
 		ImGui::TextWrapped("Spawn limit reached. Remove spawned NPCs to free slots.");
 	else if (frog)
 	{
-		ImGui::TextWrapped("Uses a free slot in a live FROG squad. Delete only removes trainer spawns.");
+		ImGui::TextWrapped("Squad and stage capacity may limit spawns. Killed copies clear automatically.");
 		if (stealthCamo_Flag || Stealth_Ghost_Flag || Stealth_Overdrive_Flag || NoAlerts_Flag)
 			ImGui::TextWrapped("Stealth or No Alerts is active. Soldiers may ignore Snake until contact.");
 	}
+	else if (npc.programId == NpcProgramId::SouthAmericaRebel || npc.programId == NpcProgramId::SouthAmericaPMC)
+		ImGui::TextWrapped("Cove Valley only. Killed soldiers free their slots automatically. Sleeping soldiers stay.");
 	else if (raven)
 		ImGui::TextWrapped("Spawns in flight. Only the original Raven advances the fight. Delete copies before unloading the trainer.");
 	else if (liquid)
@@ -5084,8 +5685,6 @@ void DrawTab(float scale)
 		ImGui::TextWrapped("Copies disappear when life or psyche reaches zero. Only the original Vamp revives and can finish the encounter. Delete copies before unloading the trainer.");
 	else if (boss)
 		ImGui::TextWrapped("Defeated copies disappear. Defeating the original ends the phase. Large groups may crash the game. Delete spawned NPCs before unloading the trainer.");
-	else
-		ImGui::TextWrapped("Cove Valley only. A PMC may need contact or damage to start fighting.");
 	if (current == NpcSpawnStatus::Queued && ImGui::Button("Cancel request")) Cancel();
 	switch (status.load())
 	{
@@ -5123,7 +5722,10 @@ void DrawTab(float scale)
 	case NpcSpawnStatus::WrongEncounter: ImGui::TextWrapped("Requires the matching boss encounter and phase."); break;
 	case NpcSpawnStatus::InvalidRegistration: ImGui::TextUnformatted("Existing boss registration is invalid. Reload the checkpoint."); break;
 	case NpcSpawnStatus::IdentityInUse: ImGui::TextUnformatted("Actor ID in use. Try again."); break;
-	case NpcSpawnStatus::RegistryFull: ImGui::TextUnformatted(pending.program == NpcProgramId::HavenTrooper ? "No free FROG squad slot." : "Actor registry full."); break;
+	case NpcSpawnStatus::RegistryFull:
+		ImGui::TextUnformatted(pending.program == NpcProgramId::HavenTrooper ? "No free FROG squad slot." :
+			pending.program == NpcProgramId::SouthAmericaRebel ? "No free Rebel squad slot." : "Actor registry full.");
+		break;
 	case NpcSpawnStatus::PlayerUnavailable: ImGui::TextUnformatted("Player coordinates unavailable."); break;
 	case NpcSpawnStatus::NoClearGround: ImGui::TextWrapped("No clear space nearby. Move into the open and try again."); break;
 	case NpcSpawnStatus::RenderCapacityLow: ImGui::TextWrapped("Too few free rendering slots. Wait for effects to clear or delete spawned NPCs, then retry."); break;
